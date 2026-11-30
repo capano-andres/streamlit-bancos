@@ -140,17 +140,22 @@ st.title("Selector de Banco y Subida de PDF")
 # Selector de banco
 banco_seleccionado = st.selectbox("Selecciona un banco:", bancos)
 
-# Modo anual / multi-período (solo disponible para Galicia)
-if banco_seleccionado == "Galicia":
+# Modo anual / multi-período (bancos con resumen anual)
+BANCOS_ANUAL = {"Galicia": "GALICIA", "Credicoop": "CREDICOOP", "Credicoop (Formato 2)": "CREDICOOP"}
+if banco_seleccionado in BANCOS_ANUAL:
     modo = st.radio(
         "Modo",
-        ["Resumen mensual (PDF)", "Resumen anual / varios períodos (Excel)"],
+        ["Resumen mensual (PDF)", "Resumen anual / varios períodos (Excel)", "Completar mes en planilla anual"],
         horizontal=True,
-        key="galicia_modo",
+        key="anual_modo",
     )
     if modo.startswith("Resumen anual"):
         from galicia_anual_app import render as render_anual
-        render_anual()
+        render_anual(BANCOS_ANUAL[banco_seleccionado])
+        st.stop()
+    if modo.startswith("Completar"):
+        from completar_mes_app import render as render_completar
+        render_completar(BANCOS_ANUAL[banco_seleccionado])
         st.stop()
 
 # Input CUITs propios (solo para Santander Prueba)

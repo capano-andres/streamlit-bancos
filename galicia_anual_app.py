@@ -1,5 +1,6 @@
-"""Interfaz Streamlit del resumen anual / multi-período Galicia."""
+"""Interfaz Streamlit del resumen anual / multi-período (Galicia, Credicoop)."""
 import json
+import re
 
 import pandas as pd
 import streamlit as st
@@ -13,11 +14,38 @@ COLS_IDENT = ["CUIT", "Nombre", "Columna", "Tipo"]
 
 
 @st.cache_data(show_spinner=False)
-def _leer(nombre, contenido):
+def _leer(nombre, contenido, banco):
     try:
-        return ga.leer_excel_mensual(nombre, contenido), None
+        return ga.leer_excel_mensual(nombre, contenido, banco), None
     except ValueError as e:
         return None, str(e)
+
+
+@st.cache_data(show_spinner=False)
+def _leer_anual(nombre, contenido):
+    return ga.leer_anual_app(nombre, contenido)
+
+
+def _restaurar_config(datos_anual):
+    """Carga en la pantalla la configuración y los datos de la cuenta guardados en el anual."""
+    ss = st.session_state
+    cfg = datos_anual["config"] or {}
+    ss["an_ident_base"] = pd.DataFrame(cfg.get("identificados", []), columns=COLS_IDENT)
+    ss["an_ident_ver"] += 1
+    ss.pop("an_ident_df", None)
+    ss["an_asign"] = dict(cfg.get("asignaciones", {}))
+    ss["an_dud_ver"] += 1
+    if cfg.get("umbral"):
+        ss["an_umbral"] = int(cfg["umbral"])
+    dc = datos_anual["datos_cuenta"] or {}
+    tipo_txt = {v: k for k, v in TIPOS_CUENTA.items()}.get(dc.get("tipo_cuenta"))
+    for k, v in (("sociedad", dc.get("sociedad")), ("cuit", dc.get("cuit")), ("nro_cuenta", dc.get("nro_cuenta")),
+                 ("cbu", dc.get("cbu")), ("tipo_cuenta", tipo_txt), ("moneda", dc.get("moneda")),
+                 ("ejercicio_nro", dc.get("ejercicio_nro")), ("subtitulo", dc.get("subtitulo")),
+                 ("fecha_cierre", dc.get("fecha_cierre"))):
+        if v not in (None, ""):
+            ss[f"an_dc_{k}"] = v if k == "fecha_cierre" else str(v)
+    ss["an_titular_cargado"] = re.sub(r"\D", "", str(dc.get("cuit") or "")) or ss.get("an_titular_cargado")
 
 
 def _estado_inicial():
@@ -55,17 +83,35 @@ def _fmt(v):
     return f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def render():
+def render(banco="GALICIA"):
+    """banco: clave de ga.BANCOS_INFO (GALICIA, CREDICOOP)."""
     _estado_inicial()
     ss = st.session_state
+    nombre_banco = banco.title()
 
     st.markdown("---")
-    st.caption("Subí los Excel mensuales de Galicia que genera esta app (modo 'Resumen mensual').")
+    st.caption(f"Subí los Excel mensuales de {nombre_banco} que genera esta app (modo 'Resumen mensual').")
 
     # ------------------------------------------------------------------ Paso 1
     st.header("1. Carga de resúmenes")
-    archivos = st.file_uploader("Excel mensuales de Galicia", type=["xlsx"], accept_multiple_files=True,
-                                key="an_archivos")
+    archivos = st.file_uploader(f"Excel mensuales de {nombre_banco}", type=["xlsx"], accept_multiple_files=True,
+                                key=f"an_archivos_{banco}")
+    anual = st.file_uploader("Anual generado por la app (opcional): para agregarle los meses de arriba",
+                             type=["xlsx"], key=f"an_anual_{banco}")
+
+    previos = []
+    if anual is not None:
+        try:
+            datos_anual = _leer_anual(anual.name, anual.getvalue())
+        except ValueError as e:
+            st.error(str(e))
+            return
+        previos = datos_anual["periodos"]
+        for a in datos_anual["advertencias"]:
+            st.warning(a)
+        if ss.get("an_anual_cargado") != (anual.name, anual.size):
+            _restaurar_config(datos_anual)
+            ss["an_anual_cargado"] = (anual.name, anual.size)
 
     with st.expander("Configuración guardada (CUITs identificados y asignaciones)"):
         cfg = st.file_uploader("Cargar configuración (.json)", type=["json"], key="an_cfg")
@@ -84,19 +130,25 @@ def render():
             except Exception as e:
                 st.error(f"No se pudo leer la configuración: {e}")
 
-    if not archivos:
+    if not archivos and not previos:
         st.info("Subí uno o más Excel mensuales para empezar.")
         return
 
     periodos, errores = [], []
-    for f in archivos:
-        p, err = _leer(f.name, f.getvalue())
+    for f in archivos or []:
+        p, err = _leer(f.name, f.getvalue(), banco)
         if err:
             errores.append(err)
         else:
             periodos.append(p)
     for e in errores:
         st.error(e)
+    # Meses del anual: si se subió de nuevo el mismo mes, manda el Excel mensual nuevo
+    nuevos = {(p.hasta.year, p.hasta.month) for p in periodos}
+    reemplazados = [p for p in previos if (p.hasta.year, p.hasta.month) in nuevos]
+    if reemplazados:
+        st.info("Se reemplazan con el Excel mensual subido: " + ", ".join(ga.MESES[p.hasta.month - 1] for p in reemplazados))
+    periodos = [p for p in previos if (p.hasta.year, p.hasta.month) not in nuevos] + periodos
     if not periodos:
         return
 
@@ -136,6 +188,8 @@ def render():
             tipo_cuenta = TIPOS_CUENTA[tipo_txt]
             moneda = st.selectbox("Moneda", ["$", "USD"], key="an_dc_moneda")
             ejercicio = st.text_input("Ejercicio económico N°", key="an_dc_ejercicio_nro")
+            subtitulo = st.text_input("Subtítulo de la hoja del año (ej. CUENTA SUELDO)", key="an_dc_subtitulo",
+                                      placeholder="Vacío = según el tipo de cuenta")
             cierre = st.date_input("Ejercicio finalizado", value=None, key="an_dc_fecha_cierre", format="DD/MM/YYYY")
 
     # ------------------------------------------------------------------ Paso 2
@@ -157,12 +211,19 @@ def render():
     ss["an_ident_df"] = ident_df
     identificados = _ident_actual()
 
-    movs, cols = ga.clasificar(periodos, identificados, ss["an_asign"], cuit_titular)
+    ss.setdefault("an_umbral", 0)
+    umbral_txt = st.number_input(
+        "Columna propia en el resumen para terceros cuyo total supere $ (0 = todos en una sola columna, "
+        "desplegados en la hoja TERCEROS)", min_value=0, step=100000, key="an_umbral")
+    umbral = umbral_txt or None
+
+    movs, cols = ga.clasificar(periodos, identificados, ss["an_asign"], cuit_titular, umbral=umbral)
     col_por_clave = {c.clave: c for c in cols}
 
     with st.expander("Contrapartes detectadas en transferencias", expanded=False):
-        st.caption(f"Débitos a terceros con total mayor a $ {_fmt(ga.UMBRAL_TERCEROS)} reciben columna propia; "
-                   "el resto va a OTROS. Marcá las que quieras discriminar y agregalas a la tabla de arriba.")
+        st.caption("Las transferencias de/a terceros van a una sola columna por lado y se despliegan, una fila por "
+                   "contraparte, en la hoja TERCEROS. Marcá las que quieras en su propia columna y agregalas "
+                   "a la tabla de arriba.")
         filas = ga.resumen_contrapartes(movs)
         if filas:
             df_cp = pd.DataFrame(filas)
@@ -274,9 +335,10 @@ def render():
                                   value=True, key="an_detalle")
     datos_cuenta = dict(sociedad=sociedad, cuit=cuit, nro_cuenta=nro_cuenta, cbu=cbu, tipo_cuenta=tipo_cuenta,
                         moneda=moneda, ejercicio_nro=ejercicio, fecha_cierre=cierre,
-                        saldo_anterior=periodos[0].saldo_inicial)
-    contenido = ga.generar_excel_anual(periodos, movs, cols, datos_cuenta, incluir_detalle)
-    nombre = f"Galicia Resumen {periodos[0].hasta:%m-%Y} a {periodos[-1].hasta:%m-%Y}.xlsx"
+                        saldo_anterior=periodos[0].saldo_inicial, banco=banco, subtitulo=subtitulo.strip().upper())
+    config = {"identificados": identificados, "asignaciones": ss["an_asign"], "umbral": umbral}
+    contenido = ga.generar_excel_anual(periodos, movs, cols, datos_cuenta, incluir_detalle, config=config)
+    nombre = f"{nombre_banco} Resumen {periodos[0].hasta:%m-%Y} a {periodos[-1].hasta:%m-%Y}.xlsx"
     c1, c2 = st.columns(2)
     with c1:
         st.download_button("Descargar Excel anual", data=contenido, file_name=nombre, type="primary",
@@ -286,10 +348,11 @@ def render():
             "identificados": identificados,
             "asignaciones": ss["an_asign"],
             "datos_cuenta": {"sociedad": sociedad, "cuit": cuit, "nro_cuenta": nro_cuenta, "cbu": cbu,
-                             "tipo_cuenta": tipo_txt, "moneda": moneda, "ejercicio_nro": ejercicio},
+                             "tipo_cuenta": tipo_txt, "moneda": moneda, "ejercicio_nro": ejercicio,
+                             "subtitulo": subtitulo},
         }
         st.download_button("Guardar configuración (.json)", data=json.dumps(cfg_out, ensure_ascii=False, indent=2),
-                           file_name=f"config resumen {ga.normalizar(sociedad) or 'galicia'}.json",
+                           file_name=f"config resumen {ga.normalizar(sociedad) or banco.lower()}.json",
                            mime="application/json")
 
 

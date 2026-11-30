@@ -25,3 +25,5 @@ __pycache__/
 
 # PERO NO ignorar el archivo de requerimientos
 !requirements.txt
+# Memoria de clasificación por cliente (datos de clientes)
+memoria_clientes/

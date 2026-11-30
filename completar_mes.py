@@ -1,0 +1,520 @@
+"""
+Completar uno o más meses en una planilla anual hecha a mano (formato del estudio: hoja EXTRACTO con un
+bloque por mes -fila con el nombre del mes, filas de importes y fila TOTALES- y una hoja del año con
+fórmulas que apuntan a esos TOTALES).
+
+La planilla se abre tal cual y sólo se escriben importes en el bloque del mes: el resto (otros meses,
+hoja del año, formato, retoques manuales) no se toca.
+
+Clasificación de cada movimiento, en orden:
+  1. memoria del cliente (lo aprendido / lo que el usuario asignó antes), por CUIT o por concepto;
+  2. nombre de una columna que aparece en la descripción (ej. "EDENOR");
+  3. reglas generales (galicia_anual) mapeadas a los encabezados del cliente;
+  4. si nada aplica: columna por defecto y queda como dudoso para que el usuario elija.
+
+Este módulo no depende de Streamlit (la UI está en completar_mes_app.py).
+"""
+import io
+import json
+import os
+import re
+from collections import Counter, OrderedDict, defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime
+
+from openpyxl import load_workbook
+from openpyxl.comments import Comment
+from openpyxl.utils import get_column_letter
+
+import galicia_anual as ga
+
+MEMORIA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memoria_clientes")
+
+
+# ---------------------------------------------------------------------------
+# Lectura de la planilla manual
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ColManual:
+    letra: str
+    idx: int
+    h1: str
+    h2: str
+    lado: str = "D"  # C / D
+
+    @property
+    def etiqueta(self):
+        return self.h1 + (f" / {self.h2}" if self.h2 else "")
+
+    @property
+    def norm(self):
+        return ga.normalizar(self.etiqueta)
+
+
+@dataclass
+class Bloque:
+    mes: int          # 1..12
+    fila_mes: int
+    fila_tot: int
+
+    @property
+    def filas(self):
+        return list(range(self.fila_mes + 1, self.fila_tot))
+
+
+@dataclass
+class Planilla:
+    wb: object
+    ws: object                       # hoja EXTRACTO
+    columnas: list                   # [ColManual]
+    bloques: dict                    # mes -> Bloque
+    saldo_anterior: float = None
+    sociedad: str = ""
+    cuit: str = ""
+    advertencias: list = field(default_factory=list)
+
+    def col(self, etiqueta):
+        return next((c for c in self.columnas if c.etiqueta == etiqueta), None)
+
+    def de_lado(self, lado):
+        return [c for c in self.columnas if c.lado == lado]
+
+
+def _texto_celda(ws, r, c):
+    """Valor de la celda, o el de la celda superior-izquierda si está dentro de un rango combinado."""
+    for rng in ws.merged_cells.ranges:
+        if rng.min_row <= r <= rng.max_row and rng.min_col <= c <= rng.max_col:
+            return ws.cell(rng.min_row, rng.min_col).value, (rng.min_row, rng.max_row, rng.min_col, rng.max_col)
+    return ws.cell(r, c).value, None
+
+
+def _hoja_extracto(wb):
+    for ws in wb.worksheets:
+        if ga.normalizar(ws.title) == "EXTRACTO":
+            return ws
+    for ws in wb.worksheets:  # sin nombre estándar: la que tenga "MES" en A1 y bloques TOTALES
+        if ga.normalizar(ws.cell(1, 1).value) == "MES":
+            return ws
+    return None
+
+
+def _lado_columnas(wb, ws_ext, columnas):
+    """
+    Créditos = columnas del EXTRACTO referenciadas en la hoja del año a la izquierda de 'TOTAL / CREDITO'.
+    Si no se puede determinar, todo lo anterior a la primera columna de IMP LEY 25413 es crédito.
+    """
+    creditos = set()
+    for ws in wb.worksheets:
+        if ws is ws_ext:
+            continue
+        col_tc = fila_tc = None
+        for row in ws.iter_rows(min_row=1, max_row=min(ws.max_row, 40)):
+            for c in row:
+                if ga.normalizar(c.value) == "CREDITO" and ga.normalizar(ws.cell(c.row - 1, c.column).value) == "TOTAL":
+                    col_tc, fila_tc = c.column, c.row
+                    break
+            if col_tc:
+                break
+        if not col_tc:
+            continue
+        for r in range(fila_tc + 1, fila_tc + 4):
+            for cidx in range(2, col_tc):
+                v = ws.cell(r, cidx).value
+                m = re.match(r"^=\+?'?EXTRACTO'?!\$?([A-Z]+)\$?\d+$", str(v or "").replace(" ", ""), re.I)
+                if m:
+                    creditos.add(m.group(1).upper())
+        if creditos:
+            break
+    if not creditos:
+        for c in columnas:
+            if "25413" in c.norm or c.norm.startswith("IMP"):
+                break
+            creditos.add(c.letra)
+    for c in columnas:
+        c.lado = "C" if c.letra in creditos else "D"
+
+
+def leer_planilla(contenido):
+    try:
+        wb = load_workbook(io.BytesIO(contenido))
+    except Exception as e:
+        raise ValueError(f"No se pudo abrir la planilla ({e})")
+    if ga.HOJA_APP in wb.sheetnames:
+        raise ValueError("Esta planilla fue generada por la app: para agregarle meses usá el modo 'Resumen anual / "
+                         "varios períodos' y subila en 'Anual generado por la app' junto con el Excel mensual nuevo.")
+    ws = _hoja_extracto(wb)
+    if ws is None:
+        raise ValueError("La planilla no tiene una hoja EXTRACTO.")
+
+    # Encabezados (filas 1-2)
+    columnas = []
+    for cidx in range(2, ws.max_column + 1):
+        v1, rng = _texto_celda(ws, 1, cidx)
+        if v1 is None or str(v1).strip() == "":
+            continue
+        h1 = re.sub(r"\s+", " ", str(v1)).strip()
+        h2 = None
+        if not (rng and rng[1] >= 2):  # si la fila 1 no está combinada hacia abajo, puede haber subencabezado
+            v2 = ws.cell(2, cidx).value
+            h2 = re.sub(r"\s+", " ", str(v2)).strip() if v2 not in (None, "") else None
+        columnas.append(ColManual(get_column_letter(cidx), cidx, h1, h2))
+    if not columnas:
+        raise ValueError("No se encontraron encabezados en las filas 1 y 2 del EXTRACTO.")
+    # etiquetas repetidas (ej. TRANSFERENCIA en créditos y en débitos) se distinguen por la letra
+    vistos = Counter(c.etiqueta for c in columnas)
+    _lado_columnas(wb, ws, columnas)
+    for c in columnas:
+        if vistos[(c.h1 + (f" / {c.h2}" if c.h2 else ""))] > 1:
+            c.h1 = f"{c.h1} ({'crédito' if c.lado == 'C' else 'débito'})"
+
+    # Bloques de meses
+    bloques, mes_actual, fila_mes = {}, None, None
+    for r in range(3, ws.max_row + 1):
+        a = ga.normalizar(ws.cell(r, 1).value)
+        if a in ga.MESES:
+            mes_actual, fila_mes = ga.MESES.index(a) + 1, r
+        elif a == "TOTALES" and mes_actual:
+            bloques[mes_actual] = Bloque(mes_actual, fila_mes, r)
+            mes_actual = None
+    if not bloques:
+        raise ValueError("No se encontraron bloques de meses (fila con el mes y fila TOTALES) en el EXTRACTO.")
+
+    p = Planilla(wb, ws, columnas, bloques)
+    for wsd in wb.worksheets:
+        if ga.normalizar(wsd.title) == "DATOS CUENTAS":
+            p.sociedad = str(wsd["D2"].value or "").strip()
+            p.cuit = re.sub(r"\D", "", str(wsd["D3"].value or ""))
+            v = wsd["J5"].value
+            p.saldo_anterior = float(v) if isinstance(v, (int, float)) else None
+    return p
+
+
+# ---------------------------------------------------------------------------
+# Valores de los bloques
+# ---------------------------------------------------------------------------
+
+RE_SUMA = re.compile(r"^=\+?\s*-?[\d.,]+(\s*[+\-]\s*[\d.,]+)*\s*$")
+
+
+def _importes_celda(v):
+    """Importes de una celda: número, o fórmula de suma simple '=1500+2300'. Otras fórmulas -> []."""
+    if isinstance(v, (int, float)):
+        return [float(v)]
+    s = str(v or "").strip()
+    if RE_SUMA.match(s):
+        partes = re.findall(r"[+\-]?\s*[\d.,]+", s[1:])
+        out = []
+        for x in partes:
+            x = x.replace(" ", "")
+            if "," in x:
+                x = x.replace(".", "").replace(",", ".")
+            out.append(float(x))
+        return out
+    return []
+
+
+def valores_bloque(planilla, mes):
+    """{letra: [importes]} del bloque del mes."""
+    b = planilla.bloques[mes]
+    out = {}
+    for c in planilla.columnas:
+        vals = []
+        for r in b.filas:
+            vals += _importes_celda(planilla.ws.cell(r, c.idx).value)
+        if vals:
+            out[c.letra] = vals
+    return out
+
+
+def mes_tiene_datos(planilla, mes):
+    return bool(valores_bloque(planilla, mes))
+
+
+def saldo_al_inicio(planilla, mes):
+    """Saldo anterior + créditos - débitos de los meses cargados antes de `mes` (None si falta el saldo anterior)."""
+    if planilla.saldo_anterior is None:
+        return None
+    saldo = planilla.saldo_anterior
+    lado = {c.letra: c.lado for c in planilla.columnas}
+    for m in range(1, mes):
+        if m not in planilla.bloques:
+            continue
+        for letra, vals in valores_bloque(planilla, m).items():
+            saldo += sum(vals) if lado[letra] == "C" else -sum(vals)
+    return round(saldo, 2)
+
+
+# ---------------------------------------------------------------------------
+# Memoria del cliente
+# ---------------------------------------------------------------------------
+
+def clave_memoria(mov):
+    """
+    Clave con la que se recuerda la columna de un movimiento. Si tiene contraparte identificada (CUIT o
+    nombre) se recuerda SÓLO por la contraparte: el concepto ("TRANSFERENCIA A TERCEROS ...") es el mismo
+    para todos los destinatarios y aplicarlo a uno nuevo lo mandaría a la columna de otro.
+    """
+    if mov.contraparte and mov.contraparte.cuit:
+        return [f"cuit:{mov.lado}:{mov.contraparte.cuit}"]
+    if mov.contraparte and mov.contraparte.nombre:
+        return [f"nombre:{mov.lado}:{ga.normalizar(mov.contraparte.nombre)}"]
+    return [f"concepto:{mov.lado}:{mov.concepto}"]
+
+
+def ruta_memoria(planilla):
+    ident = planilla.cuit or ga.normalizar(planilla.sociedad).replace(" ", "_") or "sin_nombre"
+    return os.path.join(MEMORIA_DIR, f"{ident}.json")
+
+
+def cargar_memoria(planilla):
+    ruta = ruta_memoria(planilla)
+    if os.path.exists(ruta):
+        with open(ruta, encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def guardar_memoria(planilla, memoria):
+    os.makedirs(MEMORIA_DIR, exist_ok=True)
+    with open(ruta_memoria(planilla), "w", encoding="utf-8") as f:
+        json.dump(memoria, f, ensure_ascii=False, indent=2, sort_keys=True)
+
+
+def recordar(memoria, mov, etiqueta):
+    """Guarda en la memoria la columna elegida para este movimiento (por contraparte o por concepto)."""
+    for k in clave_memoria(mov):
+        memoria[k] = etiqueta
+
+
+def aprender_de_meses(planilla, periodos_previos, movs_previos):
+    """
+    Compara los movimientos de meses ya cargados en la planilla con sus extractos: cada importe se busca
+    en las columnas del mismo lado de ese bloque. Devuelve ({clave: etiqueta}, n_coincidencias, n_total).
+    """
+    votos = defaultdict(Counter)
+    ok = total = 0
+    lado_letra = {c.letra: c for c in planilla.columnas}
+    for pi, p in enumerate(periodos_previos):
+        if p.hasta.month not in planilla.bloques:
+            continue
+        restantes = {l: Counter(round(v, 2) for v in vals) for l, vals in valores_bloque(planilla, p.hasta.month).items()}
+        for m in [x for x in movs_previos if x.periodo_idx == pi]:
+            total += 1
+            imp = round(m.importe, 2)
+            letra = next((l for l, cnt in restantes.items() if lado_letra[l].lado == m.lado and cnt[imp] > 0), None)
+            if not letra:
+                continue
+            restantes[letra][imp] -= 1
+            ok += 1
+            for k in clave_memoria(m):
+                votos[k][lado_letra[letra].etiqueta] += 1
+    memoria = {}
+    for k, cnt in votos.items():
+        etiqueta, n = cnt.most_common(1)[0]
+        if n / sum(cnt.values()) >= 0.6:  # criterio claro; si está muy repartido no se aprende
+            memoria[k] = etiqueta
+    return memoria, ok, total
+
+
+# ---------------------------------------------------------------------------
+# Clasificación
+# ---------------------------------------------------------------------------
+
+# clave de regla (galicia_anual) -> posibles encabezados en la planilla del cliente: (texto en H1, texto en H2 o None)
+SINONIMOS = {
+    "C_EFECT": [("DEPOSITO", "EFECT"), ("DEPOSITO EFECTIVO", None), ("EFECTIVO", None), ("DEPOSITO", None)],
+    "C_CHEQUES": [("DEPOSITO", "CHEQUE"), ("CHEQUES", None)],
+    "C_COELSA": [("COELSA", None), ("TRANSFERENCIAS RECIBIDAS", None), ("TRANSFERENCIA", None)],
+    "C_TERCEROS": [("TRANSFERENCIAS RECIBIDAS", "TERCEROS"), ("TRANSFERENCIA", None)],
+    "C_PROPIA": [("ENTRE CUENTAS", None), ("PROPIA", None)],
+    "C_RESCATE": [("RESCATE", None)],
+    "C_PROMO": [("REINTEGRO", None), ("PROMOCION", None)],
+    "C_INTERESES": [("INTERES", None)],
+    "C_DEV_LEY": [("DEVOLUCION", "25413"), ("DEVOLUCION", None)],
+    "C_DEV_COM": [("DEVOLUCION", "COMISION"), ("DEVOLUCION", None)],
+    "C_DEV_INT": [("DEVOLUCION", "INT"), ("DEVOLUCION", None)],
+    "C_TARJ": [("TARJETA", None), ("LIQUIDACION", None)],
+    "C_CH_RECH": [("RECHAZ", None)],
+    "D_LEY_DEB": [("25413", "DEB")],
+    "D_LEY_CRED": [("25413", "CRED")],
+    "D_EXENTO": [("GTOS BANCARIOS", "EXENTO"), ("GASTOS BANCARIOS", "EXENTO")],
+    "D_GRAV21": [("GTOS BANCARIOS", "GRAV 21"), ("GASTOS BANCARIOS", "GRAV 21"), ("BANCARIOS", "GRAV")],
+    "D_IVA21": [("GTOS BANCARIOS", "IVA 21"), ("GASTOS BANCARIOS", "IVA 21"), ("BANCARIOS", "IVA")],
+    "D_GRAV105": [("GTOS BANCARIOS", "GRAV 10"), ("BANCARIOS", "GRAV 10")],
+    "D_IVA105": [("GTOS BANCARIOS", "IVA 10"), ("BANCARIOS", "IVA 10")],
+    "D_PERC_IVA": [("PERCEP I.V.A", None), ("PERCEP IVA", None), ("PERC. IVA", None), ("PERC IVA", None)],
+    "D_PERC_IIBB": [("PERC. IIBB", None), ("PERC IIBB", None), ("PERCEP IIBB", None)],
+    "D_SIRCREB": [("SIRCREB", None)],
+    "D_AFIP": [("AFIP", None), ("ARCA", None)],
+    "D_SUSC": [("SUSCRIPCION", None)],
+    "D_VISA": [("PAGO TARJETA", None), ("TARJETA", None)],
+    "D_MASTER": [("PAGO TARJETA", None), ("TARJETA", None)],
+    "D_COMPRA_DEB": [("COMPRA T. DEB", None), ("COMPRA", "DEB"), ("COMPRA T", None)],
+    "D_HABERES": [("HABERES", None), ("SUELDO", None)],
+    "D_PROPIA": [("CTAS. PROPIAS", None), ("CTAS PROPIAS", None), ("PROPIA", None)],
+    "D_OTROS": [("TRANSFERENCIA", None)],
+    "D_TER": [("TRANSFERENCIA", None)],
+    "D_CH_PAG": [("CHEQUES PAGADOS", None), ("CHEQUES", None)],
+    "D_CH_RECH": [("RECHAZ", None)],
+    "D_CONTRACARGO": [("CONTRACARGO", None)],
+    "D_PAYWAY": [("PAYWAY", None)],
+}
+POR_DEFECTO = {"C": ["OTROS CREDITOS", "OTROS"], "D": ["TRANSFERENCIA", "OTROS"]}
+PALABRAS_GENERICAS = {"TRANSF", "TRANSFERENCIA", "TRANSFERENCIAS", "PAGO", "PAGOS", "DEBITO", "CREDITO", "OTROS",
+                      "SERVICIOS", "VARIOS", "CUENTA", "CUENTAS", "PROPIAS", "COMPRA", "IMPUESTO", "TARJETAS",
+                      "DEPOSITO", "CHEQUES", "GASTOS", "BANCARIOS", "EXTRACCION", "AUTOMATICO", "ENTRE"}
+
+
+def _buscar_sinonimo(clave, lado, cols):
+    base = clave.split(":")[0]
+    for h1, h2 in SINONIMOS.get(base, []):
+        for c in cols:
+            if c.lado != lado:
+                continue
+            n1, n2 = ga.normalizar(c.h1), ga.normalizar(c.h2 or "")
+            if ga.normalizar(h1) in n1 and (h2 is None or ga.normalizar(h2) in n2):
+                return c
+    return None
+
+
+# Columnas típicas de servicios: palabra del encabezado -> empresas que aparecen en la descripción
+SERVICIOS_CONOCIDOS = {
+    "GAS": ["NATURGY", "METROGAS", "CAMUZZI", "LITORAL GAS", "GASNOR", "ECOGAS", "GAS NATURAL BAN", "GASNEA"],
+    "TELEFONIA": ["CLARO", "MOVISTAR", "PERSONAL", "TELECOM", "FIBERTEL", "TELEFONICA", "TELECENTRO", "IPLAN"],
+    "TELEFONO": ["CLARO", "MOVISTAR", "PERSONAL", "TELECOM", "TELEFONICA"],
+    "INTERNET": ["FIBERTEL", "TELECENTRO", "IPLAN", "PERSONAL FLOW", "FLOW"],
+    "LUZ": ["EDENOR", "EDESUR", "EDELAP", "EDEA", "EPEC", "EDET", "EPE "],
+    "ELECTRICIDAD": ["EDENOR", "EDESUR", "EDELAP", "EDEA", "EPEC"],
+    "AGUA": ["AYSA", "AGUAS ", "ABSA", "AGUAS CORDOBESAS"],
+    "SEGURO": ["MAPFRE", "SANCOR", "FEDERACION PATRONAL", "LA SEGUNDA", "ZURICH", "ALLIANZ", "RIVADAVIA SEG"],
+    "CABLE": ["DIRECTV", "CABLEVISION", "TELECENTRO", "SUPERCANAL"],
+}
+
+
+def _buscar_por_encabezado(mov, cols):
+    """Columna cuyo nombre (alguna palabra distintiva) aparece en la descripción, o columna de servicio
+    (GAS, TELEFONIA, SEGURO...) cuya empresa aparece en la descripción. Sólo si hay una única candidata."""
+    d = " " + re.sub(r"[^A-Z0-9 ]", " ", ga.normalizar(mov.descripcion)) + " "
+    candidatas = []
+    for c in cols:
+        if c.lado != mov.lado:
+            continue
+        palabras_col = re.sub(r"[^A-Z0-9 ]", " ", c.norm).split()
+        palabras = [w for w in palabras_col if len(w) >= 5 and w not in PALABRAS_GENERICAS]
+        if palabras and any(f" {w} " in d for w in palabras):
+            candidatas.append(c)
+            continue
+        for clave, empresas in SERVICIOS_CONOCIDOS.items():
+            if clave in palabras_col and any(f" {e.strip()} " in d for e in empresas):
+                candidatas.append(c)
+                break
+    return candidatas[0] if len(candidatas) == 1 else None
+
+
+def _por_defecto(lado, cols):
+    for texto in POR_DEFECTO[lado]:
+        c = next((c for c in cols if c.lado == lado and ga.normalizar(texto) in c.norm), None)
+        if c:
+            return c
+    return next(c for c in cols if c.lado == lado)
+
+
+@dataclass
+class Asignacion:
+    mov: object
+    col: ColManual
+    origen: str      # memoria | encabezado | regla | defecto | manual
+    dudoso: bool
+    motivo: str = ""
+
+
+COLUMNAS_TERCEROS = ("C_TERCEROS", "C_COELSA", "D_OTROS")
+
+
+def clasificar_mes(planilla, periodos, memoria, cuit_titular=""):
+    """Clasifica los movimientos de los períodos a completar en las columnas de la planilla."""
+    movs, _ = ga.clasificar(periodos, [], {}, cuit_titular, umbral=None)
+    cols = planilla.columnas
+    out = []
+    for m in movs:
+        col, origen = None, None
+        for k in clave_memoria(m):
+            if k in memoria and planilla.col(memoria[k]) and planilla.col(memoria[k]).lado == m.lado:
+                col, origen = planilla.col(memoria[k]), "memoria"
+                break
+        if not col:
+            col = _buscar_por_encabezado(m, cols)
+            origen = "encabezado" if col else None
+        if not col and m.sugerida and not m.dudoso:
+            col = _buscar_sinonimo(m.columna, m.lado, cols)
+            origen = "regla" if col else None
+        if not col:
+            col, origen = _por_defecto(m.lado, cols), "defecto"
+        if origen == "defecto":
+            out.append(Asignacion(m, col, origen, True, "Sin regla ni antecedente: elegí la columna"))
+        elif origen == "regla" and m.columna in COLUMNAS_TERCEROS and m.contraparte and m.contraparte.clave:
+            # destinatario/ordenante nuevo: se propone la columna genérica pero se pide confirmar una vez
+            out.append(Asignacion(m, col, origen, True, f"Contraparte nueva: {m.contraparte.display}"))
+        else:
+            out.append(Asignacion(m, col, origen, False))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Escritura
+# ---------------------------------------------------------------------------
+
+def _fmt_num(v):
+    return f"{v:.2f}".rstrip("0").rstrip(".")
+
+
+def completar(planilla, periodos, asignaciones, sobrescribir=False, comentarios=True):
+    """
+    Escribe los importes en los bloques de los meses. Si una columna tiene más importes que filas libres,
+    la última fila lleva una fórmula de suma con los restantes (no se insertan filas: rompería las
+    referencias de la hoja del año). Devuelve (bytes del xlsx, advertencias).
+    """
+    ws = planilla.ws
+    adv = []
+    por_mes = defaultdict(lambda: defaultdict(list))
+    for a in asignaciones:
+        p = periodos[a.mov.periodo_idx]
+        por_mes[p.hasta.month][a.col.letra].append(a)
+
+    for mes, por_col in por_mes.items():
+        b = planilla.bloques.get(mes)
+        if not b:
+            adv.append(f"La planilla no tiene bloque para {ga.MESES[mes - 1]}: no se completó.")
+            continue
+        if mes_tiene_datos(planilla, mes):
+            if not sobrescribir:
+                adv.append(f"{ga.MESES[mes - 1]} ya tiene importes cargados: no se modificó (marcá 'sobrescribir').")
+                continue
+            for r in b.filas:
+                for c in planilla.columnas:
+                    cell = ws.cell(r, c.idx)
+                    if _importes_celda(cell.value):
+                        cell.value = None
+                        cell.comment = None
+        filas = b.filas
+        for letra, lista in por_col.items():
+            col = next(c for c in planilla.columnas if c.letra == letra)
+            libres = len(filas)
+            directos = lista if len(lista) <= libres else lista[:libres - 1]
+            resto = [] if len(lista) <= libres else lista[libres - 1:]
+            for i, a in enumerate(directos):
+                cell = ws.cell(filas[i], col.idx, round(a.mov.importe, 2))
+                if comentarios:
+                    cell.comment = Comment(f"{a.mov.fecha} - {a.mov.descripcion}"[:500], "App bancos")
+            if resto:
+                cell = ws.cell(filas[libres - 1], col.idx, "=" + "+".join(_fmt_num(a.mov.importe) for a in resto))
+                if comentarios:
+                    texto = "\n".join(f"{a.mov.fecha} - {a.mov.importe:,.2f} - {a.mov.descripcion[:60]}" for a in resto)
+                    cell.comment = Comment(texto[:2000], "App bancos")
+                adv.append(f"{ga.MESES[mes - 1]} / {col.etiqueta}: {len(lista)} importes en {libres} filas; "
+                           f"los últimos {len(resto)} quedaron sumados en una fórmula en la última fila.")
+    planilla.wb.calculation.fullCalcOnLoad = True
+    out = io.BytesIO()
+    planilla.wb.save(out)
+    return out.getvalue(), adv
