@@ -135,6 +135,16 @@ def procesar_banco(banco_seleccionado, archivo_pdf):
 
 
 # Interfaz principal de Streamlit
+modo = st.radio(
+    "Modo",
+    ["Resumen mensual (PDF)", "Resumen anual / varios períodos (Excel)"],
+    horizontal=True,
+)
+if modo.startswith("Resumen anual"):
+    from galicia_anual_app import render as render_anual
+    render_anual()
+    st.stop()
+
 st.title("Selector de Banco y Subida de PDF")
 
 # Selector de banco
