@@ -81,6 +81,19 @@ def procesar_supervielle(archivo_pdf):
                     linea_mov = linea.strip()
                     if re.match(r"^\d{2}/\d{2}/\d{2}", linea_mov):
                         movimientos.append(linea_mov)
+                    elif (
+                        movimientos
+                        and linea_mov
+                        and re.match(r"^\s{6,}\S", linea)
+                        and not any(x in linea for x in (
+                            "Saldo del per", "SALDO PERIODO", "Detalle de Movimientos"
+                        ))
+                    ):
+                        # Continuación de la descripción del movimiento anterior
+                        # (línea indentada sin fecha, ej: "Cuentas Propias",
+                        # "Nro Comercio: ... Marca: VISA"). Se guarda separada por
+                        # "\n" para no mezclar posibles montos con los del movimiento.
+                        movimientos[-1] += "\n" + linea_mov
 
                 if "NUMERO DE CUENTA" in linea or "Nro.:" in linea:
                     capturar = True
@@ -132,6 +145,10 @@ def procesar_supervielle(archivo_pdf):
 
                 linea_previa = linea
 
+            def unir_extras(descripcion, extras):
+                extras = [re.sub(r'\s{2,}', ' ', e).strip() for e in extras if e.strip()]
+                return " | ".join([descripcion] + extras) if extras else descripcion
+
             def procesar_movimientos(movimientos_cuenta, saldo_inicial):
                 movimientos_limpios = []
                 # El saldo inicial viene del header "Saldo del período anterior"
@@ -141,10 +158,13 @@ def procesar_supervielle(archivo_pdf):
                     # El orden de fecha/importe/saldo/descripción varía según el
                     # extracto (algunos listan los montos antes de la descripción),
                     # así que los montos se detectan sin asumir una posición fija.
-                    matches = pattern_monto.findall(movimiento)
+                    # La primera línea trae fecha/montos; el resto son
+                    # continuaciones de la descripción.
+                    principal, *extras = movimiento.split("\n")
+                    matches = pattern_monto.findall(principal)
 
-                    fecha = movimiento[:8]
-                    resto = movimiento[9:].strip()
+                    fecha = principal[:8]
+                    resto = principal[9:].strip()
 
                     if len(matches) >= 2:
                         # LOGICA ESTANDAR: Tiene Importe y Saldo (al menos 2 montos)
@@ -159,6 +179,7 @@ def procesar_supervielle(archivo_pdf):
                         # Descripción: todo lo que queda al quitar los montos
                         descripcion = pattern_monto.sub('', resto).strip()
                         descripcion = re.sub(r'\s{2,}', ' ', descripcion).strip()
+                        descripcion = unir_extras(descripcion, extras)
 
                         mov_obj = {
                             "Fecha": fecha,
@@ -194,6 +215,8 @@ def procesar_supervielle(archivo_pdf):
                             # Agregue mas keywords
                             if any(kw.lower() in descripcion.lower() for kw in keywords_debito):
                                 importe_directo *= -1
+
+                        descripcion = unir_extras(descripcion, extras)
 
                         mov_obj = {
                             "Fecha": fecha,
