@@ -51,7 +51,7 @@ streamlit run app.py
 
 ## Resumen anual / varios períodos (Galicia)
 
-En la app elegí el modo **"Resumen anual / varios períodos (Excel)"** y subí juntos los Excel mensuales
+En la app seleccioná el banco **Galicia** y elegí el modo **"Resumen anual / varios períodos (Excel)"**; subí juntos los Excel mensuales
 que genera el modo mensual para Galicia. La app:
 
 1. Ordena los resúmenes por fecha de cierre y controla saldos (continuidad entre meses, duplicados).

@@ -59,8 +59,8 @@ def render():
     _estado_inicial()
     ss = st.session_state
 
-    st.title("Resumen anual / varios períodos")
-    st.caption("Banco Galicia · Subí los Excel mensuales que genera esta app (modo 'Resumen mensual').")
+    st.markdown("---")
+    st.caption("Subí los Excel mensuales de Galicia que genera esta app (modo 'Resumen mensual').")
 
     # ------------------------------------------------------------------ Paso 1
     st.header("1. Carga de resúmenes")

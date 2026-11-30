@@ -135,20 +135,23 @@ def procesar_banco(banco_seleccionado, archivo_pdf):
 
 
 # Interfaz principal de Streamlit
-modo = st.radio(
-    "Modo",
-    ["Resumen mensual (PDF)", "Resumen anual / varios períodos (Excel)"],
-    horizontal=True,
-)
-if modo.startswith("Resumen anual"):
-    from galicia_anual_app import render as render_anual
-    render_anual()
-    st.stop()
-
 st.title("Selector de Banco y Subida de PDF")
 
 # Selector de banco
 banco_seleccionado = st.selectbox("Selecciona un banco:", bancos)
+
+# Modo anual / multi-período (solo disponible para Galicia)
+if banco_seleccionado == "Galicia":
+    modo = st.radio(
+        "Modo",
+        ["Resumen mensual (PDF)", "Resumen anual / varios períodos (Excel)"],
+        horizontal=True,
+        key="galicia_modo",
+    )
+    if modo.startswith("Resumen anual"):
+        from galicia_anual_app import render as render_anual
+        render_anual()
+        st.stop()
 
 # Input CUITs propios (solo para Santander Prueba)
 cuits_propios = []
