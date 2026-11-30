@@ -3,7 +3,7 @@ Resumen anual / multi-período Galicia.
 
 Toma N Excel mensuales generados por la app (hoja "Reporte Galicia"),
 clasifica cada movimiento en columnas contables y genera la planilla
-anual con las hojas DATOS CUENTAS, EXTRACTO, resumen (año) y Hoja1,
+anual con las hojas DATOS CUENTAS, EXTRACTO y resumen (año),
 respetando el formato de la planilla manual del estudio.
 
 Este módulo no depende de Streamlit (la UI está en galicia_anual_app.py).
@@ -17,6 +17,7 @@ from datetime import date, datetime
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
+from openpyxl.formatting.rule import CellIsRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.properties import PageSetupProperties
@@ -34,17 +35,6 @@ FMT_PESOS = '_-[$$-2C0A]\\ * #,##0.00_-;\\-[$$-2C0A]\\ * #,##0.00_-;_-[$$-2C0A]\
 FILL_MES = PatternFill(start_color="C0C0C0", end_color="C0C0C0", fill_type="solid")
 FILL_TOT = PatternFill(start_color="00CCFF", end_color="00CCFF", fill_type="solid")
 FILL_SALDO = PatternFill(start_color="CCFFFF", end_color="CCFFFF", fill_type="solid")
-
-BANCOS_CUIT = [
-    ("BANCO CIUDAD", "30-99903208-3"), ("BANCO PROVINCIA", "33-99924210-9"),
-    ("BANCO GALICIA", "30-50000173-5"), ("BANCO CREDICOOP", "30-57142135-2"),
-    ("BANCO SANTANDER RIO", "30-50000845-4"), ("BANCO ITAU", "30-58018941-1"),
-    ("BANCO SUPERVIELLE", "33-50000517-9"), ("BANCO FRANCES", "30-50000319-3"),
-    ("BANCO NACION", "30-50001091-2"), ("BANCO ICBC", "30-70944784-6"),
-    ("BANCO HSBC", "33-53718600-9"), ("KREISSPARKASSE EUSKIRCHEN", None),
-    ("BANCO PATAGONIA", "30-50000661-3"), ("BANCO MACRO", "30-50001008-4"),
-    ("BANCO COMAFI", "30-60473101-8"),
-]
 
 # Código de entidad (3 primeros dígitos del CBU) -> banco
 BANCOS_CBU = {
@@ -743,17 +733,10 @@ def generar_excel_anual(periodos, movimientos, columnas, datos_cuenta, incluir_d
     anios = sorted({p.hasta.year for p in periodos})
     nombre_resumen = str(anios[0]) if len(anios) == 1 else f"{anios[0]}-{anios[-1]}"
     ws_res = wb.create_sheet(nombre_resumen)
-    ws_bcos = wb.create_sheet("Hoja1")
 
     _hoja_datos(ws_datos, datos_cuenta, anios[-1])
     letra, filas_tot = _hoja_extracto(ws_ext, periodos, movimientos, columnas, incluir_detalle)
     _hoja_resumen(ws_res, periodos, columnas, letra, filas_tot)
-    for i, (b, cuit) in enumerate(BANCOS_CUIT, start=1):
-        ws_bcos.cell(i, 1, b)
-        if cuit:
-            ws_bcos.cell(i, 2, cuit)
-    ws_bcos.column_dimensions["A"].width = 30
-    ws_bcos.column_dimensions["B"].width = 16
 
     wb.active = 2
     out = io.BytesIO()
@@ -822,6 +805,11 @@ def _hoja_datos(ws, dc, anio):
             ws[f"{col}{r}"].number_format = FMT_NUM
     ws["J18"] = "=+J12+J13+J14-J15-J16-J17"
     ws["J18"].number_format = FMT_NUM
+
+    # Marco gris de la planilla original (celdas pintadas alrededor de los datos)
+    for coord in ("A2 B2 C2 G2 I2 L2 A3 B3 C3 F3 G3 H3 I3 A4 B4 C4 G4 H4 I4 A5 B5 C5 F5 G5 H5 I5 "
+                  "A6 B6 C6 F6 G6 A7 B7 C7 E7 F7 G7 C8 G8 H8 I8 J8 H9 I9 J9").split():
+        ws[coord].fill = FILL_MES
 
     for col, w in {"A": 4.57, "B": 11.57, "C": 12, "D": 14, "E": 14, "F": 14, "G": 9.57,
                    "H": 11.57, "I": 26, "J": 16, "K": 11.43, "L": 11.43, "M": 11.43}.items():
@@ -1049,6 +1037,14 @@ def _hoja_resumen(ws, periodos, columnas, letra, filas_tot):
     fila_label(s3_tot, "TOTALES", total=True)
     for col in (2, 3, 4, 5, 7, 8, 9, 10, 11, 12):
         _celda_dato(ws.cell(s3_tot, col), f"=SUM({L(col)}{s3_ini}:{L(col)}{s3_tot - 1})", total=True)
+
+    # Formato condicional de la planilla original: celdas en 0 -> fondo verde claro, número violeta
+    regla_cero = CellIsRule(operator="equal", formula=["0"], font=Font(name="Arial", color="800080"),
+                            fill=PatternFill(start_color="E2EFDA", end_color="E2EFDA", fill_type="solid"))
+    rangos = [f"B{s1_head}:{L(c_total - 1)}{s1_tot}", f"{L(c_imp)}{s1_ini}:{L(ultima_s1)}{s1_tot}",
+              f"B{s2_head}:{L(c_totdeb - 1)}{s2_tot}"]
+    ws.conditional_formatting.add(" ".join(rangos), regla_cero)
+    ws.freeze_panes = "B1"
 
     # Dimensiones e impresión
     ws.column_dimensions["A"].width = 14.6

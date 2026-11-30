@@ -55,7 +55,7 @@ En la app seleccioná el banco **Galicia** y elegí el modo **"Resumen anual / v
 que genera el modo mensual para Galicia. La app:
 
 1. Ordena los resúmenes por fecha de cierre y controla saldos (continuidad entre meses, duplicados).
-2. Clasifica cada movimiento en las columnas de la planilla contable (DATOS CUENTAS / EXTRACTO / resumen / Hoja1).
+2. Clasifica cada movimiento en las columnas de la planilla contable (DATOS CUENTAS / EXTRACTO / resumen).
 3. Permite, antes de generar, identificar CUITs o razones sociales (socios, empresas, cuentas propias) y
    reasignar movimientos dudosos a otra columna o a una columna nueva.
 4. La configuración (identificados + asignaciones + datos de la cuenta) se puede guardar en `.json` y reutilizar.
