@@ -1171,6 +1171,15 @@ def _clasificar_auto(mov, cuit_titular, ultima_comision, banco="", titular=""):
     mov.dudoso, mov.motivo = True, "Débito sin regla: va a OTROS"
 
 
+SIEMPRE_PRESENTES = {"D_LEY_DEB", "D_LEY_CRED"}  # IMP LEY 25413: siempre, aunque estén en 0
+
+
+def _columnas_conocidas():
+    """Todas las columnas fijas por clave (para fórmulas de columnas que pueden no estar en este anual)."""
+    return {c.clave: c for c in COLS_CREDITO_BASE + COLS_IMPUESTOS + [COL_SUSC, COL_HABERES, COL_OTROS]
+            + COLS_DEBITO_FINAL}
+
+
 def construir_columnas(movimientos):
     """Arma la lista ordenada de columnas según los movimientos clasificados."""
     usadas = OrderedDict()
@@ -1179,23 +1188,24 @@ def construir_columnas(movimientos):
         usadas.setdefault(m.columna, True)
         totales[m.columna] += m.importe
 
-    cols = [c for c in COLS_CREDITO_BASE if not c.opcional or c.clave in usadas]
+    # Sólo las columnas que tienen movimientos; IMP LEY 25413 (S/DEB y S/CRED) siempre
+    cols = [c for c in COLS_CREDITO_BASE if c.clave in usadas]
     for k in usadas:
         if k.startswith("C_ID:"):
             cols.append(Columna(k, "C", k[5:], None, 1))
     for k in usadas:
         if k.startswith("C_EXTRA:"):
             cols.append(Columna(k, "C", k[8:], None, 1))
-    cols += COLS_IMPUESTOS
-    cols.append(COL_SUSC)
+    cols += [c for c in COLS_IMPUESTOS if c.clave in SIEMPRE_PRESENTES or c.clave in usadas]
+    cols += [COL_SUSC] if COL_SUSC.clave in usadas else []
     # Sólo los bancos que efectivamente aparecen, ordenados por monto total
     bancos = sorted({k[9:] for k in usadas if k.startswith("D_PROPIA:")}, key=lambda b: -totales["D_PROPIA:" + b])
     cols += [Columna("D_PROPIA:" + b, "D", "TRANSFERENCIA PROPIA", b) for b in bancos]
     terceros = [k for k in usadas if k.startswith("D_TER:")]
     terceros.sort(key=lambda k: -totales[k])
     cols += [Columna(k, "D", "TRANSFERENCIAS A TERCEROS", k[6:]) for k in terceros]
-    cols += [COL_HABERES, COL_OTROS]
-    cols += [c for c in COLS_DEBITO_FINAL if not c.opcional or c.clave in usadas]
+    cols += [c for c in (COL_HABERES, COL_OTROS) if c.clave in usadas]
+    cols += [c for c in COLS_DEBITO_FINAL if c.clave in usadas]
     for k in usadas:
         if k.startswith("D_EXTRA:"):
             cols.append(Columna(k, "D", k[8:], None))
@@ -1376,7 +1386,8 @@ def _ref_movimientos(columnas):
     Devuelve ref(clave, celda_mes) -> fórmula que suma en MOVIMIENTOS los importes de esa columna y ese mes.
     Así la hoja del año se actualiza al instante si se cambia 'COLUMNA EXTRACTO' en MOVIMIENTOS.
     """
-    etiqueta = {c.clave: c.etiqueta for c in columnas}
+    etiqueta = {k: c.etiqueta for k, c in _columnas_conocidas().items()}
+    etiqueta.update({c.clave: c.etiqueta for c in columnas})
 
     def ref(clave, celda_mes):
         imp, mes, col = _LM["IMPORTE"], _LM["MES"], _LM["COLUMNA EXTRACTO"]
@@ -1769,9 +1780,17 @@ def _hoja_resumen(ws, periodos, columnas, ref, subtitulo="", totales=None):
     c_total = 2 + nc            # TOTAL CREDITO
     c_imp = c_total + 1         # IMP LEY 25413 S/DEB
     c_imp2 = c_total + 2        # IMP LEY 25413 S/CRED (siempre se crean las dos, aunque estén en 0)
-    c_exento, c_grav, c_ivacf = c_imp2 + 1, c_imp2 + 2, c_imp2 + 3
-    c_perc = [c_imp2 + 4, c_imp2 + 5, c_imp2 + 6, c_imp2 + 7]  # PERCEP IVA, PERC IIBB, SIRCREB, AFIP
-    ultima_s1 = c_perc[-1]
+    presentes = {c.clave for c in columnas}
+    # GTOS BANCARIOS (EXENTO / GRAV / IVA CF) sólo si hubo gastos bancarios; percepciones sólo las usadas
+    hay_gtos = bool(presentes & {"D_EXENTO", "D_GRAV21", "D_IVA21", "D_GRAV105", "D_IVA105"})
+    perc_claves = [k for k in ("D_PERC_IVA", "D_PERC_IIBB", "D_SIRCREB", "D_AFIP") if k in presentes]
+    if hay_gtos:
+        c_exento, c_grav, c_ivacf = c_imp2 + 1, c_imp2 + 2, c_imp2 + 3
+    else:
+        c_exento = c_grav = c_ivacf = None
+    base_perc = (c_ivacf or c_imp2) + 1
+    c_perc = [base_perc + i for i in range(len(perc_claves))]
+    ultima_s1 = c_perc[-1] if c_perc else (c_ivacf or c_imp2)
 
     # ---------- Sección 2: débitos ----------
     s2_head = s1_tot + 2
@@ -1853,9 +1872,10 @@ def _hoja_resumen(ws, periodos, columnas, ref, subtitulo="", totales=None):
     # ---- Sección 1
     mes_header(s1_head)
     items = ref_header(col_c)
-    items += [("TOTAL", ["CREDITO"]), ("IMP LEY 25413", ["S/DEB", "S/CRED"]),
-              ("GTOS BANCARIOS", ["EXENTO", "GRAV", "IVA CF"])]
-    items += ref_header([imp["D_PERC_IVA"], imp["D_PERC_IIBB"], imp["D_SIRCREB"], imp["D_AFIP"]])
+    items += [("TOTAL", ["CREDITO"]), ("IMP LEY 25413", ["S/DEB", "S/CRED"])]
+    if hay_gtos:
+        items += [("GTOS BANCARIOS", ["EXENTO", "GRAV", "IVA CF"])]
+    items += ref_header([imp[k] for k in perc_claves])
     _header_2_filas(ws, s1_head, 2, items)
     # Bordes de encabezado como la original: TOTAL CREDITO abierto a la derecha
     ws.cell(s1_head, c_total).border = _brd("medium", None, "medium", None)
@@ -1868,13 +1888,15 @@ def _hoja_resumen(ws, periodos, columnas, ref, subtitulo="", totales=None):
         fila_label(r, p.etiqueta, ultima=pi == n - 1)
         for j, c in enumerate(col_c):
             _celda_dato(ws.cell(r, 2 + j), ext(c.clave, r), **kw, **laterales_s1(2 + j))
-        _celda_dato(ws.cell(r, c_total), f"=SUM(B{r}:{L(c_total - 1)}{r})", **kw, **laterales_s1(c_total))
+        _celda_dato(ws.cell(r, c_total), f"=SUM(B{r}:{L(c_total - 1)}{r})" if col_c else 0, **kw,
+                    **laterales_s1(c_total))
         _celda_dato(ws.cell(r, c_imp), f"=G{r3}", **kw, **laterales_s1(c_imp))     # S/DEB (sección 3)
         _celda_dato(ws.cell(r, c_imp2), f"=H{r3}", **kw, **laterales_s1(c_imp2))   # S/CRED (sección 3)
-        _celda_dato(ws.cell(r, c_exento), ext("D_EXENTO", r), **kw, **laterales_s1(c_exento))
-        _celda_dato(ws.cell(r, c_grav), f"=B{r3}+D{r3}", **kw, **laterales_s1(c_grav))
-        _celda_dato(ws.cell(r, c_ivacf), f"=C{r3}+E{r3}", **kw, **laterales_s1(c_ivacf))
-        for col, clave in zip(c_perc, ("D_PERC_IVA", "D_PERC_IIBB", "D_SIRCREB", "D_AFIP")):
+        if hay_gtos:
+            _celda_dato(ws.cell(r, c_exento), ext("D_EXENTO", r), **kw, **laterales_s1(c_exento))
+            _celda_dato(ws.cell(r, c_grav), f"=B{r3}+D{r3}", **kw, **laterales_s1(c_grav))
+            _celda_dato(ws.cell(r, c_ivacf), f"=C{r3}+E{r3}", **kw, **laterales_s1(c_ivacf))
+        for col, clave in zip(c_perc, perc_claves):
             _celda_dato(ws.cell(r, col), ext(clave, r), **kw)
     fila_label(s1_tot, "TOTALES", total=True)
     for col in range(2, ultima_s1 + 1):
@@ -1899,7 +1921,8 @@ def _hoja_resumen(ws, periodos, columnas, ref, subtitulo="", totales=None):
         for j, c in enumerate(col_d2):
             _celda_dato(ws.cell(r, 2 + j), ext(c.clave, r), **kw)
         _celda_dato(ws.cell(r, c_totdeb),
-                    f"=SUM({L(c_imp)}{r1}:{L(ultima_s1)}{r1})+SUM(B{r}:{L(c_totdeb - 1)}{r})", **kw, **sin_laterales)
+                    f"=SUM({L(c_imp)}{r1}:{L(ultima_s1)}{r1})" + (f"+SUM(B{r}:{L(c_totdeb - 1)}{r})" if col_d2 else ""),
+                    **kw, **sin_laterales)
         anterior = celda_saldo_ant if pi == 0 else f"{L(c_saldo)}{r - 1}"
         _celda_dato(ws.cell(r, c_saldo), f"={anterior}+{L(c_total)}{r1}-{L(c_totdeb)}{r}",
                     bold=True, fill=FILL_SALDO, **kw)
@@ -1942,7 +1965,7 @@ def _hoja_resumen(ws, periodos, columnas, ref, subtitulo="", totales=None):
             _celda_dato(ws.cell(r, col), ext(clave, r), **kw, izq=lat3[col][0], der=lat3[col][1])
         _celda_dato(ws.cell(r, 9), f"=+(G{r}+H{r})*33%", **kw, izq=lat3[9][0], der=lat3[9][1])
         _celda_dato(ws.cell(r, 10), f"=+G{r}+H{r}-I{r}", **kw, izq=lat3[10][0], der=lat3[10][1])
-        _celda_dato(ws.cell(r, 11), f"=SUM({L(c_exento)}{r1}:{L(c_grav)}{r1})", **kw)
+        _celda_dato(ws.cell(r, 11), f"=B{r}+D{r}+{ext('D_EXENTO', r)[1:]}", **kw)
         _celda_dato(ws.cell(r, 12), f"=+J{r}+K{r}", **kw)
     fila_label(s3_tot, "TOTALES", total=True)
     for col in (2, 3, 4, 5, 7, 8, 9, 10, 11, 12):
@@ -1971,10 +1994,10 @@ def _hoja_resumen(ws, periodos, columnas, ref, subtitulo="", totales=None):
     for col, v in ([(2 + j, T.get(c.clave, 0)) for j, c in enumerate(col_c)] +
                    [(2 + j, T.get(c.clave, 0)) for j, c in enumerate(col_d2)] +
                    [(c_total, tot_cred), (c_totdeb, tot_deb), (c_saldo, max(tot_cred, tot_deb)),
-                    (c_imp, T.get("D_LEY_DEB", 0)), (c_imp2, T.get("D_LEY_CRED", 0)), (c_exento, T.get("D_EXENTO", 0)),
-                    (c_grav, T.get("D_GRAV21", 0) + T.get("D_GRAV105", 0)),
-                    (c_ivacf, T.get("D_IVA21", 0) + T.get("D_IVA105", 0))] +
-                   [(col, T.get(k, 0)) for col, k in zip(c_perc, ("D_PERC_IVA", "D_PERC_IIBB", "D_SIRCREB", "D_AFIP"))] +
+                    (c_imp, T.get("D_LEY_DEB", 0)), (c_imp2, T.get("D_LEY_CRED", 0))] +
+                   ([(c_exento, T.get("D_EXENTO", 0)), (c_grav, T.get("D_GRAV21", 0) + T.get("D_GRAV105", 0)),
+                     (c_ivacf, T.get("D_IVA21", 0) + T.get("D_IVA105", 0))] if hay_gtos else []) +
+                   [(col, T.get(k, 0)) for col, k in zip(c_perc, perc_claves)] +
                    [(col, T.get(k, 0)) for col, k in zip((2, 3, 4, 5, 7, 8), ("D_GRAV21", "D_IVA21", "D_GRAV105",
                                                                              "D_IVA105", "D_LEY_DEB", "D_LEY_CRED"))] +
                    [(col, T.get("D_LEY_DEB", 0) + T.get("D_LEY_CRED", 0) + T.get("D_GRAV21", 0) + T.get("D_EXENTO", 0))

@@ -421,7 +421,9 @@ def render(banco="GALICIA"):
                 movs_lado = [m for m in lista if m.lado == lado]
                 if not movs_lado:
                     continue
-                cols_lado = [c for c in cols if c.lado == lado]
+                # Columnas del anual + las fijas que todavía no tienen movimientos (si se asigna a una, aparece)
+                claves_lado = {c.clave for c in cols}
+                cols_lado = [c for c in cols if c.lado == lado] +                     [c for c in ga._columnas_conocidas().values() if c.lado == lado and c.clave not in claves_lado]
                 clave_por_nombre = {nombre_corto(c): c.clave for c in cols_lado}
                 opciones = [SIN_CAMBIO] + list(clave_por_nombre)
                 comunes = {
