@@ -396,6 +396,23 @@ def render(banco="GALICIA"):
         else:
             st.caption("Cada fila agrupa los movimientos con la misma descripción (sin números): elegí la columna o "
                        "escribí una nueva y se asigna a todos. Tip: Shift + rueda del mouse para desplazarte.")
+        # Filtro por texto + marcar todas las filtradas (para no tildar miles de filas a mano)
+        f1, f2 = st.columns([3, 1])
+        with f1:
+            filtro = st.text_input("Filtrar descripciones que contengan",
+                                   placeholder="Ej.: NAVE   ·   varios separados por coma: NAVE, PAYWAY, PRISMA",
+                                   key="an_filtro_desc")
+        with f2:
+            st.write("")
+            marcar_todas = st.checkbox("Marcar todas las filtradas", key="an_marcar_filtradas")
+        terminos = [ga.normalizar(t) for t in filtro.split(",") if t.strip()]
+        if terminos:
+            lista = [m for m in lista if any(t in ga.normalizar(m.descripcion) for t in terminos)]
+            st.caption(f"Filtro aplicado: {len(lista)} movimiento(s) coinciden.")
+            if not lista:
+                st.info("Ninguna descripción coincide con el filtro.")
+        sel_inicial = bool(marcar_todas)
+        clave_vista = f"{abs(hash((filtro, marcar_todas))) % 10**8}"
         ediciones = []  # (DataFrame editado, {etiqueta: clave})
         with st.form("an_form_dudosos"):
             for lado, titulo in (("C", "Créditos"), ("D", "Débitos")):
@@ -417,7 +434,7 @@ def render(banco="GALICIA"):
                 }
                 if detalle:
                     df_d = pd.DataFrame([{
-                        "Sel": False, "ID": f"id:{m.id}", "Concepto": f"concepto:{m.lado}:{m.concepto}",
+                        "Sel": sel_inicial, "ID": f"id:{m.id}", "Concepto": f"concepto:{m.lado}:{m.concepto}",
                         "Período": periodos[m.periodo_idx].etiqueta, "Fecha": m.fecha,
                         "Descripción": m.descripcion, "Importe": m.importe,
                         "Columna actual": etiqueta(m.columna).split(" · ", 1)[-1], "Motivo": m.motivo,
@@ -441,7 +458,7 @@ def render(banco="GALICIA"):
                         actuales = {etiqueta(m.columna).split(" · ", 1)[-1] for m in ms}
                         meses = list(dict.fromkeys(periodos[m.periodo_idx].etiqueta for m in ms))
                         filas_g.append({
-                            "Sel": False, "ID": f"concepto:{lado}:{concepto}", "Descripción": ms[0].descripcion,
+                            "Sel": sel_inicial, "ID": f"concepto:{lado}:{concepto}", "Descripción": ms[0].descripcion,
                             "Cantidad": len(ms), "Total": round(sum(m.importe for m in ms), 2),
                             "Meses": ", ".join(meses) if len(meses) <= 3 else f"{len(meses)} meses",
                             "Columna actual": actuales.pop() if len(actuales) == 1 else "(varias)",
@@ -458,7 +475,7 @@ def render(banco="GALICIA"):
                     st.markdown(f"**{titulo}** ({len(movs_lado)} movimientos en {len(filas_g)} descripciones)")
                 ed = st.data_editor(
                     df_d, hide_index=True, use_container_width=True,
-                    key=f"an_dud_editor_{lado}_{'det' if detalle else 'grp'}_{ss['an_dud_ver']}",
+                    key=f"an_dud_editor_{lado}_{'det' if detalle else 'grp'}_{ss['an_dud_ver']}_{clave_vista}",
                     disabled=[c for c in df_d.columns
                               if c not in ("Sel", "Asignar a", "Nueva columna", "Aplicar a iguales")],
                     # Primero lo que se edita, al final lo informativo: así no hace falta desplazarse
