@@ -1,6 +1,7 @@
 """Interfaz Streamlit del resumen anual / multi-período (Galicia, Credicoop)."""
 import json
 import re
+from datetime import date
 
 import pandas as pd
 import streamlit as st
@@ -15,10 +16,41 @@ COLS_IDENT = ["CUIT", "Nombre", "Columna", "Tipo"]
 
 @st.cache_data(show_spinner=False)
 def _leer(nombre, contenido, banco):
+    """[Periodo] (uno por cuenta del Excel mensual), error."""
     try:
-        return ga.leer_excel_mensual(nombre, contenido, banco), None
+        return ga.leer_excel_mensual_cuentas(nombre, contenido, banco), None
     except ValueError as e:
-        return None, str(e)
+        return [], str(e)
+
+
+CAMPOS_POR_CUENTA = ("nro_cuenta", "cbu", "tipo_cuenta", "moneda", "subtitulo")
+
+
+def _control_cuenta(cuenta, moneda):
+    """
+    Al cambiar de cuenta (resúmenes con varias cuentas) guarda las asignaciones y los datos propios de la cuenta
+    anterior y recupera los de la elegida. Las contrapartes identificadas son del cliente y se comparten.
+    """
+    ss = st.session_state
+    guardadas = ss.setdefault("an_por_cuenta", {})
+    actual = ss.get("an_cuenta_activa")
+    if actual == cuenta:
+        return
+    if actual is not None:
+        guardadas[actual] = {"asign": dict(ss["an_asign"]),
+                             **{k: ss.get(f"an_dc_{k}") for k in CAMPOS_POR_CUENTA}}
+        previo = guardadas.get(cuenta, {})
+        ss["an_asign"] = dict(previo.get("asign", {}))
+        ss["an_dud_ver"] += 1
+        for k in CAMPOS_POR_CUENTA:
+            if previo.get(k) is not None:
+                ss[f"an_dc_{k}"] = previo[k]
+            else:
+                ss.pop(f"an_dc_{k}", None)
+    ss["an_cuenta_activa"] = cuenta
+    if cuenta:
+        ss.setdefault("an_dc_nro_cuenta", cuenta)
+    ss.setdefault("an_dc_moneda", "USD" if moneda == "USD" else "$")
 
 
 @st.cache_data(show_spinner=False)
@@ -35,6 +67,8 @@ def _restaurar_config(datos_anual):
     ss.pop("an_ident_df", None)
     ss["an_asign"] = dict(cfg.get("asignaciones", {}))
     ss["an_dud_ver"] += 1
+    if "por_fecha" in cfg:
+        ss["an_por_fecha"] = bool(cfg["por_fecha"])
     if cfg.get("umbral"):
         ss["an_umbral"] = int(cfg["umbral"])
     dc = datos_anual["datos_cuenta"] or {}
@@ -46,6 +80,38 @@ def _restaurar_config(datos_anual):
         if v not in (None, ""):
             ss[f"an_dc_{k}"] = v if k == "fecha_cierre" else str(v)
     ss["an_titular_cargado"] = re.sub(r"\D", "", str(dc.get("cuit") or "")) or ss.get("an_titular_cargado")
+    ss["an_cliente_adoptar"] = True  # la configuración restaurada es del cliente que se está cargando
+
+
+CAMPOS_CUENTA = ("sociedad", "cuit", "nro_cuenta", "cbu", "tipo_cuenta", "moneda", "ejercicio_nro", "subtitulo",
+                 "fecha_cierre")
+
+
+def _control_cliente(clave):
+    """
+    Si cambió el cliente (titular de los Excel subidos), limpia lo cargado para el anterior: contrapartes
+    identificadas, asignaciones manuales y datos de la cuenta. Una configuración recién restaurada
+    (anual de la app o .json) se adopta para el cliente actual. Devuelve True si se limpió algo.
+    """
+    ss = st.session_state
+    if ss.pop("an_cliente_adoptar", False):
+        ss["an_cliente"] = clave
+        return False
+    if ss.get("an_cliente") == clave:
+        return False
+    habia_datos = bool(len(ss["an_ident_base"]) or ss["an_asign"] or ss.get("an_dc_sociedad"))
+    ss["an_cliente"] = clave
+    ss["an_ident_base"] = pd.DataFrame(columns=COLS_IDENT)
+    ss["an_ident_ver"] += 1
+    ss.pop("an_ident_df", None)
+    ss["an_asign"] = {}
+    ss["an_dud_ver"] += 1
+    ss["an_titular_cargado"] = None
+    for k in CAMPOS_CUENTA:
+        ss.pop(f"an_dc_{k}", None)
+    ss["an_por_cuenta"] = {}
+    ss["an_cuenta_activa"] = None
+    return habia_datos
 
 
 def _estado_inicial():
@@ -85,6 +151,9 @@ def _fmt(v):
 
 def render(banco="GALICIA"):
     """banco: clave de ga.BANCOS_INFO (GALICIA, CREDICOOP)."""
+    # Usar todo el ancho de la pantalla en este modo (tablas con muchas columnas)
+    st.markdown("<style>.block-container{max-width:100%;padding-left:2rem;padding-right:2rem;}</style>",
+                unsafe_allow_html=True)
     _estado_inicial()
     ss = st.session_state
     nombre_banco = banco.title()
@@ -126,6 +195,7 @@ def render(banco="GALICIA"):
                 for k, v in (data.get("datos_cuenta") or {}).items():
                     ss[f"an_dc_{k}"] = v
                 ss["an_cfg_cargada"] = (cfg.name, cfg.size)
+                ss["an_cliente_adoptar"] = True
                 st.success("Configuración cargada.")
             except Exception as e:
                 st.error(f"No se pudo leer la configuración: {e}")
@@ -136,19 +206,40 @@ def render(banco="GALICIA"):
 
     periodos, errores = [], []
     for f in archivos or []:
-        p, err = _leer(f.name, f.getvalue(), banco)
+        ps, err = _leer(f.name, f.getvalue(), banco)
         if err:
             errores.append(err)
         else:
-            periodos.append(p)
+            periodos.extend(ps)
     for e in errores:
         st.error(e)
-    # Meses del anual: si se subió de nuevo el mismo mes, manda el Excel mensual nuevo
-    nuevos = {(p.hasta.year, p.hasta.month) for p in periodos}
-    reemplazados = [p for p in previos if (p.hasta.year, p.hasta.month) in nuevos]
-    if reemplazados:
-        st.info("Se reemplazan con el Excel mensual subido: " + ", ".join(ga.MESES[p.hasta.month - 1] for p in reemplazados))
-    periodos = [p for p in previos if (p.hasta.year, p.hasta.month) not in nuevos] + periodos
+
+    # Resúmenes con varias cuentas: un anual por cuenta, de a una
+    cuentas = list(dict.fromkeys(p.cuenta for p in periodos + previos))
+    cuenta = cuentas[0] if cuentas else ""
+    if len(cuentas) > 1:
+        etiquetas = {f"{c or 'Cuenta principal'} ({next((p.moneda for p in periodos + previos if p.cuenta == c), '$')})": c
+                     for c in cuentas}
+        if previos and ss.get("an_cuenta_sel") not in etiquetas:
+            # el anual subido es de esta cuenta
+            ss["an_cuenta_sel"] = next(e for e, c in etiquetas.items() if c == previos[0].cuenta)
+        st.info(f"Los resúmenes traen {len(cuentas)} cuentas: se genera un anual por cuenta. Elegí con cuál trabajar; "
+                "lo que asignes en cada una se conserva al cambiar.")
+        cuenta = etiquetas[st.selectbox("Cuenta", list(etiquetas), key="an_cuenta_sel")]
+    periodos = [p for p in periodos if p.cuenta == cuenta]
+    previos = [p for p in previos if p.cuenta == cuenta]
+
+    if ss.get("an_por_fecha", True):
+        # Por fecha, los movimientos repetidos entre el anual y los resúmenes se descartan al reagrupar
+        # (conservando la columna que tenían en el anual, aunque se haya corregido a mano)
+        periodos = previos + periodos
+    else:
+        # Por resumen: si se subió de nuevo el mismo mes, manda el Excel mensual nuevo
+        nuevos = {(p.hasta.year, p.hasta.month) for p in periodos}
+        reemplazados = [p for p in previos if (p.hasta.year, p.hasta.month) in nuevos]
+        if reemplazados:
+            st.info("Se reemplazan con el Excel mensual subido: " + ", ".join(ga.MESES[p.hasta.month - 1] for p in reemplazados))
+        periodos = [p for p in previos if (p.hasta.year, p.hasta.month) not in nuevos] + periodos
     if not periodos:
         return
 
@@ -156,12 +247,58 @@ def render(banco="GALICIA"):
     for a in advertencias:
         st.warning(a)
 
+    # Cliente nuevo: no arrastrar identificados / asignaciones / datos de la cuenta del cliente anterior
+    titular_archivos = next((p.titular for p in periodos if not p.vacio and p.titular), "")
+    if _control_cliente(ga.normalizar(titular_archivos)):
+        st.info(f"Cliente nuevo ({titular_archivos}): se limpiaron las contrapartes, asignaciones y datos de la "
+                "cuenta del cliente anterior.")
+    _control_cuenta(cuenta, next((p.moneda for p in periodos), "$"))
+
+    # Ejercicio: 12 meses que terminan en el mes de cierre (puede no ser año calendario)
+    ultimo_real = max((p for p in periodos if not p.vacio), key=lambda p: p.hasta)
+    if not isinstance(ss.get("an_dc_fecha_cierre"), date):
+        ss["an_dc_fecha_cierre"] = date(ultimo_real.hasta.year, 12, 31)
+    c1, c2 = st.columns([1, 2])
+    with c1:
+        cierre = st.date_input("Cierre del ejercicio", key="an_dc_fecha_cierre", format="DD/MM/YYYY",
+                               help="Ej.: 31/10/2026 = ejercicio de noviembre 2025 a octubre 2026.")
+    with c2:
+        por_fecha = st.checkbox("Asignar cada movimiento al mes de su fecha (no al mes de cierre del resumen)",
+                                value=True, key="an_por_fecha",
+                                help="Un resumen del 26/12 al 30/01 reparte sus movimientos entre diciembre y enero.")
+        completar = st.checkbox("Completar en 0 los meses del ejercicio sin resumen", value=True, key="an_completar")
+        meses = ga.meses_ejercicio(cierre)
+        st.caption(f"Ejercicio {ga.nombre_ejercicio(cierre)}: {ga.MESES[meses[0][1] - 1].capitalize()} {meses[0][0]} "
+                   f"a {ga.MESES[meses[-1][1] - 1].capitalize()} {meses[-1][0]}.")
+    if por_fecha:
+        periodos, adv_fecha = ga.reagrupar_por_fecha(periodos)
+        for a in adv_fecha:
+            st.warning(a)
+        ventana = set(meses)
+        fuera_ej = [p for p in periodos if (p.hasta.year, p.hasta.month) not in ventana]
+        if fuera_ej:
+            st.info("Movimientos de meses fuera del ejercicio (" + ", ".join(p.etiqueta for p in fuera_ej) + "): no se "
+                    "muestran; su efecto ya está incluido en el saldo inicial del primer mes del ejercicio.")
+        periodos = [p for p in periodos if p not in fuera_ej]
+        if not periodos:
+            st.error("Ningún movimiento cae dentro del ejercicio: revisá la fecha de cierre.")
+            return
+    if completar:
+        periodos, agregados, fuera = ga.completar_ejercicio(periodos, cierre)
+        if agregados:
+            st.info("Meses sin resumen que se cargan en 0: " + ", ".join(p.etiqueta for p in agregados))
+        if fuera:
+            st.warning("Resúmenes fuera del ejercicio (revisá la fecha de cierre): " + ", ".join(p.etiqueta for p in fuera))
+    else:
+        periodos = [p for p in periodos if not p.vacio]
+        ga._etiquetar(periodos)
+
     st.dataframe(pd.DataFrame([{
         "Período": p.etiqueta, "Archivo": p.archivo,
         "Desde": p.desde.strftime("%d/%m/%Y"), "Hasta": p.hasta.strftime("%d/%m/%Y"),
         "Saldo inicial": _fmt(p.saldo_inicial), "Créditos": _fmt(p.total_creditos),
         "Débitos": _fmt(p.total_debitos), "Saldo final": _fmt(p.saldo_final),
-        "Control": "✅" if abs(p.control) <= 0.01 else f"❌ {_fmt(p.control)}",
+        "Control": "— sin resumen (en 0)" if p.vacio else ("✅" if abs(p.control) <= 0.01 else f"❌ {_fmt(p.control)}"),
     } for p in periodos]), hide_index=True, use_container_width=True)
 
     cuit_titular = ga.detectar_cuit_titular(periodos)
@@ -190,7 +327,6 @@ def render(banco="GALICIA"):
             ejercicio = st.text_input("Ejercicio económico N°", key="an_dc_ejercicio_nro")
             subtitulo = st.text_input("Subtítulo de la hoja del año (ej. CUENTA SUELDO)", key="an_dc_subtitulo",
                                       placeholder="Vacío = según el tipo de cuenta")
-            cierre = st.date_input("Ejercicio finalizado", value=None, key="an_dc_fecha_cierre", format="DD/MM/YYYY")
 
     # ------------------------------------------------------------------ Paso 2
     st.header("2. Revisión antes de generar")
@@ -241,56 +377,73 @@ def render(banco="GALICIA"):
         else:
             st.write("No se detectaron transferencias con contraparte.")
 
-    st.subheader("Movimientos dudosos")
+    st.subheader("Movimientos a revisar")
     ver_todos = st.checkbox("Mostrar todos los movimientos (para reasignar cualquiera)", key="an_ver_todos")
     lista = [m for m in movs if ver_todos or m.dudoso or m.origen == "manual"]
     if lista:
-        opciones = [SIN_CAMBIO] + [c.etiqueta for c in cols]
-        clave_por_etiqueta = {c.etiqueta: c.clave for c in cols}
-
         def etiqueta(clave):
             return col_por_clave[clave].etiqueta if clave in col_por_clave else clave
 
-        df_d = pd.DataFrame([{
-            "ID": m.id, "Período": periodos[m.periodo_idx].etiqueta, "Fecha": m.fecha,
-            "Lado": "Crédito" if m.lado == "C" else "Débito", "Descripción": m.descripcion,
-            "Importe": m.importe, "Columna actual": etiqueta(m.columna), "Motivo": m.motivo,
-            "Asignar a": SIN_CAMBIO, "Nueva columna": "", "Aplicar a iguales": True,
-        } for m in lista])
+        def nombre_corto(c):
+            # Sin el prefijo "C · " / "D · ": cada tabla ya es de un solo lado
+            return c.etiqueta.split(" · ", 1)[-1]
+
         st.caption("Elegí una columna existente o escribí el nombre de una columna nueva. "
-                   "'Aplicar a iguales' asigna todos los movimientos con la misma descripción (sin números).")
+                   "'Iguales' asigna todos los movimientos con la misma descripción (sin números). "
+                   "Tip: para desplazarte a los costados usá Shift + rueda del mouse.")
+        ediciones = []  # (lado, DataFrame editado, {etiqueta: clave})
         with st.form("an_form_dudosos"):
-            ed = st.data_editor(
-                df_d, hide_index=True, use_container_width=True, key=f"an_dud_editor_{ss['an_dud_ver']}",
-                disabled=["ID", "Período", "Fecha", "Lado", "Descripción", "Importe", "Columna actual", "Motivo"],
-                column_config={
-                    "ID": None,
-                    "Importe": st.column_config.NumberColumn(format="%.2f"),
-                    "Asignar a": st.column_config.SelectboxColumn(options=opciones, width="large"),
-                    "Aplicar a iguales": st.column_config.CheckboxColumn(),
-                })
+            for lado, titulo in (("C", "Créditos"), ("D", "Débitos")):
+                movs_lado = [m for m in lista if m.lado == lado]
+                if not movs_lado:
+                    continue
+                cols_lado = [c for c in cols if c.lado == lado]
+                clave_por_nombre = {nombre_corto(c): c.clave for c in cols_lado}
+                opciones = [SIN_CAMBIO] + list(clave_por_nombre)
+                df_d = pd.DataFrame([{
+                    "ID": m.id, "Período": periodos[m.periodo_idx].etiqueta, "Fecha": m.fecha,
+                    "Descripción": m.descripcion, "Importe": m.importe,
+                    "Columna actual": etiqueta(m.columna).split(" · ", 1)[-1], "Motivo": m.motivo,
+                    "Asignar a": SIN_CAMBIO, "Nueva columna": "", "Aplicar a iguales": True,
+                } for m in movs_lado])
+                st.markdown(f"**{titulo}** ({len(movs_lado)})")
+                ed = st.data_editor(
+                    df_d, hide_index=True, use_container_width=True,
+                    key=f"an_dud_editor_{lado}_{ss['an_dud_ver']}",
+                    disabled=["ID", "Período", "Fecha", "Descripción", "Importe", "Columna actual", "Motivo"],
+                    # Primero lo que se edita, al final lo informativo: así no hace falta desplazarse
+                    column_order=["Período", "Fecha", "Descripción", "Importe", "Asignar a",
+                                  "Nueva columna", "Aplicar a iguales", "Columna actual", "Motivo"],
+                    column_config={
+                        "ID": None,
+                        "Período": st.column_config.TextColumn(width="small"),
+                        "Fecha": st.column_config.TextColumn(width="small"),
+                        "Descripción": st.column_config.TextColumn(width="large"),
+                        "Importe": st.column_config.NumberColumn(format="%.2f", width="small"),
+                        "Asignar a": st.column_config.SelectboxColumn(options=opciones, width="medium"),
+                        "Nueva columna": st.column_config.TextColumn(width="small"),
+                        "Aplicar a iguales": st.column_config.CheckboxColumn(
+                            "Iguales", width="small", help="Aplicar a todos los de igual descripción"),
+                        "Columna actual": st.column_config.TextColumn(width="medium"),
+                        "Motivo": st.column_config.TextColumn(width="medium"),
+                    })
+                ediciones.append((lado, ed, clave_por_nombre))
             aplicar = st.form_submit_button("Aplicar asignaciones")
         if aplicar:
             por_id = {m.id: m for m in movs}
-            problemas = 0
-            for _, r in ed.iterrows():
-                m = por_id[r["ID"]]
-                nueva = str(r["Nueva columna"] or "").strip()
-                elegido = r["Asignar a"]
-                if nueva:
-                    destino = "NEW:" + nueva
-                elif elegido and elegido != SIN_CAMBIO:
-                    destino = clave_por_etiqueta.get(elegido)
-                    if not destino or not destino.startswith(m.lado + "_"):
-                        problemas += 1
+            for lado, ed, clave_por_nombre in ediciones:
+                for _, r in ed.iterrows():
+                    m = por_id[r["ID"]]
+                    nueva = str(r["Nueva columna"] or "").strip()
+                    elegido = r["Asignar a"]
+                    if nueva:
+                        destino = "NEW:" + nueva
+                    elif elegido and elegido != SIN_CAMBIO and elegido in clave_por_nombre:
+                        destino = clave_por_nombre[elegido]
+                    else:
                         continue
-                else:
-                    continue
-                clave = f"concepto:{m.lado}:{m.concepto}" if r["Aplicar a iguales"] else f"id:{m.id}"
-                ss["an_asign"][clave] = destino
-            if problemas:
-                st.warning(f"{problemas} asignación(es) ignorada(s): un crédito sólo puede ir a columnas 'C ·' "
-                           "y un débito a columnas 'D ·'.")
+                    clave = f"concepto:{m.lado}:{m.concepto}" if r["Aplicar a iguales"] else f"id:{m.id}"
+                    ss["an_asign"][clave] = destino
             ss["an_dud_ver"] += 1
             st.rerun()
         if ss["an_asign"] and st.button("Borrar todas las asignaciones manuales"):
@@ -298,15 +451,13 @@ def render(banco="GALICIA"):
             ss["an_dud_ver"] += 1
             st.rerun()
     else:
-        st.success("No hay movimientos dudosos.")
+        st.success("No hay movimientos para revisar.")
 
     st.subheader("Vista previa de columnas")
     tot = ga.totales_por_columna(movs, cols, periodos)
     filas = []
-    for c in cols:
+    for c in cols:  # las mismas columnas que va a tener el Excel (las fijas aparecen aunque estén en 0)
         valores = tot[c.clave]
-        if not any(valores):
-            continue
         fila = {"Columna": c.etiqueta}
         for p, v in zip(periodos, valores):
             fila[p.etiqueta] = v
@@ -331,14 +482,13 @@ def render(banco="GALICIA"):
 
     # ------------------------------------------------------------------ Paso 3
     st.header("3. Generar Excel")
-    incluir_detalle = st.checkbox("Agregar fecha y descripción como comentario en cada importe de EXTRACTO",
-                                  value=True, key="an_detalle")
     datos_cuenta = dict(sociedad=sociedad, cuit=cuit, nro_cuenta=nro_cuenta, cbu=cbu, tipo_cuenta=tipo_cuenta,
                         moneda=moneda, ejercicio_nro=ejercicio, fecha_cierre=cierre,
                         saldo_anterior=periodos[0].saldo_inicial, banco=banco, subtitulo=subtitulo.strip().upper())
-    config = {"identificados": identificados, "asignaciones": ss["an_asign"], "umbral": umbral}
-    contenido = ga.generar_excel_anual(periodos, movs, cols, datos_cuenta, incluir_detalle, config=config)
-    nombre = f"{nombre_banco} Resumen {periodos[0].hasta:%m-%Y} a {periodos[-1].hasta:%m-%Y}.xlsx"
+    config = {"identificados": identificados, "asignaciones": ss["an_asign"], "umbral": umbral, "por_fecha": por_fecha}
+    contenido = ga.generar_excel_anual(periodos, movs, cols, datos_cuenta, config=config)
+    sufijo_cuenta = f" {re.sub(r'[^A-Za-z0-9 $._-]', '-', cuenta)}" if cuenta else ""
+    nombre = f"{nombre_banco}{sufijo_cuenta} Resumen {periodos[0].hasta:%m-%Y} a {periodos[-1].hasta:%m-%Y}.xlsx"
     c1, c2 = st.columns(2)
     with c1:
         st.download_button("Descargar Excel anual", data=contenido, file_name=nombre, type="primary",

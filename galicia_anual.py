@@ -3,7 +3,7 @@ Resumen anual / multi-período Galicia.
 
 Toma N Excel mensuales generados por la app (hoja "Reporte Galicia"),
 clasifica cada movimiento en columnas contables y genera la planilla
-anual con las hojas DATOS CUENTAS, EXTRACTO y resumen (año),
+anual con las hojas DATOS CUENTAS, MOVIMIENTOS y resumen (año),
 respetando el formato de la planilla manual del estudio.
 
 Este módulo no depende de Streamlit (la UI está en galicia_anual_app.py).
@@ -61,8 +61,17 @@ BANCOS_CBU = {
     "386": "ENTRE RIOS", "389": "COLUMBIA", "426": "BICA", "431": "COINAG",
     "432": "COMERCIO", "435": "SUCREDITO", "448": "DINO",
 }
-# CVU (billeteras): prefijo 0000003 = Mercado Pago; resto = billetera genérica
-BANCOS_FIJOS_PROPIA = ["SANTANDER", "BBVA", "MERCADO PAGO", "GALICIA"]
+# CVU (billeteras): "0000" + código de PSP de 4 dígitos (dígitos 5 a 8). Sólo códigos verificados;
+# el resto sale como "BILLETERA (PSP xxxx)" para poder identificarlo.
+PSP_CVU = {"0031": "MERCADO PAGO", "0079": "UALA", "0761": "PERSONAL PAY"}
+# Pistas en el texto cuando la descripción no trae CBU/CVU
+PISTAS_BANCO = [
+    (r"MERCADO LIBRE|MERCADO PAGO", "MERCADO PAGO"),
+    (r"\bUALA\b", "UALA"),
+    (r"PERSONAL PAY", "PERSONAL PAY"),
+    (r"BANCO DE GALICIA|TRANSF\.PROPIAS", "GALICIA"),
+    (r"CREDICOOP", "CREDICOOP"),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -82,6 +91,9 @@ class Periodo:
     etiqueta: str = ""
     banco: str = "GALICIA"
     fijas: dict = None  # {"C": [clave|None, ...], "D": [...]}: columnas ya definidas (períodos leídos de un anual de la app)
+    vacio: bool = False  # mes del ejercicio sin resumen: se carga en 0 arrastrando el saldo
+    cuenta: str = ""     # cuenta dentro del resumen ("" = cuenta única); un anual por cuenta
+    moneda: str = "$"    # "$" o "USD"
 
     @property
     def total_creditos(self):
@@ -152,6 +164,8 @@ COLS_CREDITO_BASE = [
     Columna("C_CHEQUES", "C", "DEPOSITO", "CHEQUES", 1),
     Columna("C_COELSA", "C", "TRANSFERENCIAS RECIBIDAS", "COELSA", 1),
     Columna("C_TERCEROS", "C", "TRANSFERENCIAS RECIBIDAS", "DE TERCEROS", 1),
+    # Créditos sin regla (como OTROS en débitos): una sola columna, para revisar
+    Columna("C_OTROS", "C", "TRANSFERENCIAS RECIBIDAS", "OTROS", 1, opcional=True),
     Columna("C_PROPIA", "C", "TRANSFERENCIA PROPIA", None, 1),
     Columna("C_TARJ", "C", "LIQUIDACION TARJETAS", None, 1, opcional=True),
     Columna("C_CH_RECH", "C", "CHEQUES RECHAZADOS", "DEVUELTOS", 1, opcional=True),
@@ -185,12 +199,21 @@ COLS_DEBITO_FINAL = [
     Columna("D_PAYWAY", "D", "SERVICIOS PAYWAY", None, opcional=True),
     Columna("D_VISA", "D", "PAGO TARJETA VISA", None),
     Columna("D_MASTER", "D", "PAGO TARJETA MASTER", None),
+    Columna("D_AMEX", "D", "PAGO TARJETA AMEX", None, opcional=True),
+    Columna("D_NARANJA", "D", "PAGO TARJETA NARANJA", None, opcional=True),
+    Columna("D_CABAL", "D", "PAGO TARJETA CABAL", None, opcional=True),
+    Columna("D_DINERS", "D", "PAGO TARJETA DINERS", None, opcional=True),
     Columna("D_COMPRA_DEB", "D", "COMPRA T. DEBITO", None),
+    Columna("D_COMPENSACION", "D", "COMPENSACION ENTRE CUENTAS", None, opcional=True),
+    Columna("D_EMBARGO", "D", "EMBARGOS JUDICIALES", None, opcional=True),
+    Columna("D_PRESTAMO", "D", "CUOTA PRESTAMO", None, opcional=True),
+    Columna("D_EXTRACCION", "D", "EXTRACCION EFECTIVO", None, opcional=True),
 ]
 
 # Columnas cuyo detalle se despliega en una hoja aparte (una fila por contraparte / marca)
 HOJA_DETALLE = {
-    "C_COELSA": "TERCEROS", "C_TERCEROS": "TERCEROS", "D_OTROS": "TERCEROS", "D_HABERES": "TERCEROS",
+    "C_COELSA": "TERCEROS", "C_TERCEROS": "TERCEROS", "C_OTROS": "TERCEROS", "D_OTROS": "TERCEROS",
+    "D_HABERES": "TERCEROS",
     "C_TARJ": "TARJETAS", "D_CONTRACARGO": "TARJETAS",
 }
 
@@ -234,6 +257,13 @@ PREFIJOS_TRANSFERENCIA = [
     "TRANSFERENCIA A TERCEROS",
     "TRANSFERENCIA DE TERCEROS",
     "CREDITO TRANSFERENCIA COELSA",
+    "CREDITO TRANSFERENCIA",
+    "TRANSFERENCIAS CASH PROVEEDORES",
+    "TRANSFERENCIA CASH PROVEEDORES",
+    "SERVICIO PAGO A PROVEEDORES",
+    "SNP PAGO A PROVEEDORES",
+    "TRANSF.FONDOS ENTRE BANCOS",
+    "TRANSF. FONDOS ENTRE BANCOS",
     "TRANSFERENCIA DE CUENTA PROPIA",
     "TRANSF. CTAS PROPIAS",
 ]
@@ -241,16 +271,18 @@ PALABRAS_RUIDO = {"VARIOS", "FACTURA", "FACTURAS", "EXPENSAS", "CU", "NO"}
 
 
 def banco_por_cbu(cbu, texto=""):
+    """
+    Banco o billetera a partir del CBU/CVU: los 3 primeros dígitos del CBU son el código de entidad del BCRA;
+    los CVU empiezan con 000 y los dígitos 5 a 8 son el código del proveedor (PSP). Sin CBU, usa pistas del texto.
+    """
     if cbu:
-        if cbu.startswith("0000003"):
-            return "MERCADO PAGO"
         if cbu.startswith("000"):
-            return "BILLETERA VIRTUAL"
+            psp = cbu[4:8]
+            return PSP_CVU.get(psp, f"BILLETERA (PSP {psp})")
         return BANCOS_CBU.get(cbu[:3], f"BANCO {cbu[:3]}")
-    if "MERCADO LIBRE" in texto or "MERCADO PAGO" in texto:
-        return "MERCADO PAGO"
-    if "BANCO DE GALICIA" in texto or "TRANSF.PROPIAS" in texto:
-        return "GALICIA"
+    for patron, banco in PISTAS_BANCO:
+        if re.search(patron, texto or ""):
+            return banco
     return ""
 
 
@@ -294,7 +326,7 @@ def extraer_contraparte(descripcion):
         m_num = re.search(r"\d{8,}", resto)
         corte = m_num.start() if m_num else len(resto)
     nombre = resto[:corte]
-    nombre = re.sub(r"^(CU|NO)\s+", "", nombre)
+    nombre = re.sub(r"^((CU|NO|RECIBIDAS?|PARTICULARES|EMPRESAS?)\s+)+", "", nombre)
     nombre = re.sub(r"[/,]", " ", nombre)
     nombre = " ".join(w for w in nombre.split() if w not in PALABRAS_RUIDO).strip()
     if not cuit and not nombre:
@@ -303,20 +335,21 @@ def extraer_contraparte(descripcion):
 
 
 def _coincide_nombre(nombre_buscado, descripcion_norm):
-    """Todas las palabras del nombre deben aparecer (admite nombres truncados por el banco)."""
+    """
+    El nombre coincide si aparecen todas sus palabras, o al menos 2 de ellas (de 4+ letras): el banco trunca
+    los nombres y a veces omite o agrega uno ("GIANNINO CRISTINA MEDINA" vs "CRISTINA MARIA GIANN").
+    """
     tokens_b = [t for t in normalizar(nombre_buscado).replace(",", " ").replace("/", " ").split() if t]
     if not tokens_b:
         return False
     tokens_d = re.sub(r"[/,]", " ", descripcion_norm).split()
-    for t in tokens_b:
-        ok = False
-        for w in tokens_d:
-            if w == t or (len(w) >= 4 and t.startswith(w)) or (len(t) >= 4 and w.startswith(t)):
-                ok = True
-                break
-        if not ok:
-            return False
-    return True
+
+    def aparece(t):
+        return any(w == t or (len(w) >= 4 and t.startswith(w)) or (len(t) >= 4 and w.startswith(t)) for w in tokens_d)
+    encontrados = [t for t in tokens_b if aparece(t)]
+    if len(encontrados) == len(tokens_b):
+        return True
+    return len([t for t in encontrados if len(t) >= 4]) >= 2
 
 
 # ---------------------------------------------------------------------------
@@ -375,13 +408,52 @@ def _columnas_lado(ws, fila_header):
     return lados[:2] if len(lados) >= 2 else None
 
 
-def leer_excel_mensual(nombre_archivo, contenido, banco_esperado=None):
-    """Lee un Excel mensual generado por la app (Galicia, Credicoop...). Devuelve Periodo o lanza ValueError."""
+def _es_hoja_resumen(ws):
+    """Hoja con el formato de los Excel mensuales de la app (SALDO INICIAL + tablas de movimientos)."""
+    return any(normalizar(ws.cell(r, 1).value) == "SALDO INICIAL" for r in range(1, min(ws.max_row, 30) + 1))
+
+
+def _nombre_cuenta(ws, varias):
+    """Nombre de la cuenta: el de la hoja cuando el Excel trae varias cuentas (los lectores de PDF nombran cada
+    hoja con el número de cuenta). Con una sola hoja tipo 'Reporte X' / 'Movimientos' es la cuenta única ("")."""
+    titulo = str(ws.title).strip()
+    if not varias and (normalizar(titulo).startswith("REPORTE") or normalizar(titulo) in ("MOVIMIENTOS", "HOJA1", "SHEET")):
+        return ""
+    return titulo
+
+
+def _moneda_hoja(ws, cuenta):
+    texto = normalizar(" ".join(str(ws.cell(r, c).value or "") for r in range(1, 6) for c in range(1, 8)) + " " + cuenta)
+    formato = str(ws["B3"].number_format or "")
+    if re.search(r"\bUSD\b|U\$S|DOLAR", texto) or "USD" in formato or "U$S" in formato:
+        return "USD"
+    return "$"
+
+
+def leer_excel_mensual_cuentas(nombre_archivo, contenido, banco_esperado=None):
+    """Lee un Excel mensual generado por la app. Devuelve [Periodo] (uno por cuenta/hoja) o lanza ValueError."""
     try:
         wb = load_workbook(io.BytesIO(contenido), data_only=False)
     except Exception as e:
         raise ValueError(f"{nombre_archivo}: no se pudo abrir el Excel ({e})")
-    ws = wb.worksheets[0]
+    hojas = [ws for ws in wb.worksheets if ws.sheet_state == "visible" and _es_hoja_resumen(ws)] or [wb.worksheets[0]]
+    varias = len(hojas) > 1
+    out = []
+    for ws in hojas:
+        cuenta = _nombre_cuenta(ws, varias)
+        p = _leer_hoja_mensual(ws, nombre_archivo + (f" [{cuenta}]" if varias else ""), banco_esperado)
+        p.cuenta, p.moneda = cuenta, _moneda_hoja(ws, cuenta)
+        out.append(p)
+    return out
+
+
+def leer_excel_mensual(nombre_archivo, contenido, banco_esperado=None):
+    """Compatibilidad: primera cuenta del Excel mensual."""
+    return leer_excel_mensual_cuentas(nombre_archivo, contenido, banco_esperado)[0]
+
+
+def _leer_hoja_mensual(ws, nombre_archivo, banco_esperado=None):
+    """Lee una hoja de un Excel mensual generado por la app. Devuelve Periodo o lanza ValueError."""
     banco = _detectar_banco(ws)
     if not banco:
         raise ValueError(f"{nombre_archivo}: no se reconoce el banco (¿es un Excel mensual generado por la app?)")
@@ -449,9 +521,9 @@ def preparar_periodos(periodos):
     """Ordena por fecha de cierre, asigna etiquetas y devuelve (periodos, advertencias)."""
     periodos = sorted(periodos, key=lambda p: (p.hasta, p.desde))
     advertencias = []
-    multi_anio = len({p.hasta.year for p in periodos}) > 1
+    _etiquetar(periodos)
+    todos, periodos = periodos, [p for p in periodos if not p.vacio]
     for p in periodos:
-        p.etiqueta = MESES[p.hasta.month - 1] + (f" {p.hasta.year}" if multi_anio else "")
         if abs(p.control) > 0.01:
             advertencias.append(f"{p.etiqueta} ({p.archivo}): el control de saldos no cierra (diferencia {p.control:,.2f}).")
     etiquetas = [p.etiqueta for p in periodos]
@@ -465,26 +537,183 @@ def preparar_periodos(periodos):
                 "puede faltar un resumen intermedio.")
         if b.desde < a.hasta:
             advertencias.append(f"Los períodos {a.etiqueta} y {b.etiqueta} se superponen.")
+    cuentas = {p.cuenta for p in periodos}
+    if len(cuentas) > 1:
+        advertencias.append("Se mezclaron movimientos de cuentas distintas: " + ", ".join(sorted(c or "única" for c in cuentas)))
     bancos = {p.banco for p in periodos}
     if len(bancos) > 1:
         advertencias.append("Los archivos son de bancos distintos: " + ", ".join(sorted(bancos)))
     titulares = {normalizar(p.titular) for p in periodos if p.titular}
     if len(titulares) > 1:
         advertencias.append("Los archivos tienen titulares distintos: " + ", ".join(sorted(titulares)))
-    return periodos, advertencias
+    return todos, advertencias
+
+
+def _etiquetar(periodos):
+    """Etiqueta = mes de cierre del resumen; se agrega el año si el conjunto abarca más de un año."""
+    multi_anio = len({p.hasta.year for p in periodos}) > 1
+    for p in periodos:
+        p.etiqueta = MESES[p.hasta.month - 1] + (f" {p.hasta.year}" if multi_anio else "")
+
+
+def meses_ejercicio(cierre):
+    """[(año, mes)] de los 12 meses del ejercicio que termina en el mes de `cierre`."""
+    y, m = cierre.year, cierre.month
+    out = []
+    for _ in range(12):
+        out.append((y, m))
+        y, m = (y, m - 1) if m > 1 else (y - 1, 12)
+    return out[::-1]
+
+
+def nombre_ejercicio(cierre):
+    """'2026' si el ejercicio es año calendario; '2025-2026' si cruza dos años."""
+    meses = meses_ejercicio(cierre)
+    return str(meses[-1][0]) if meses[0][0] == meses[-1][0] else f"{meses[0][0]}-{meses[-1][0]}"
+
+
+def reagrupar_por_fecha(periodos):
+    """
+    Reparte los movimientos en meses calendario según la FECHA de cada movimiento (un resumen del 26/12 al
+    30/01 aporta a diciembre y a enero). El saldo de cada mes se arrastra desde el saldo inicial del primer
+    período. Los períodos que vienen de un anual de la app (con `fijas`) conservan la columna de cada
+    movimiento; si un resumen nuevo repite movimientos que ya estaban en el anual, no se duplican.
+    Devuelve (períodos mensuales ordenados y etiquetados, advertencias).
+    """
+    import calendar
+    reales = sorted([p for p in periodos if not p.vacio], key=lambda p: (p.desde, p.hasta))
+    if not reales:
+        return periodos, []
+    previos = [p for p in reales if p.fijas is not None]
+    nuevos = [p for p in reales if p.fijas is None]
+
+    def clave(lado, mov):
+        f = _parse_fecha(mov[0])
+        return lado, f, normalizar(mov[1]), round(mov[2], 2)
+
+    movs = []  # (fecha, orden, lado, mov, fija, archivo)
+    ya_cargados = defaultdict(int)
+    orden = 0
+    for p in previos:
+        for lado, lista in (("C", p.creditos), ("D", p.debitos)):
+            fijas = (p.fijas or {}).get(lado) or []
+            for i, mov in enumerate(lista):
+                ya_cargados[clave(lado, mov)] += 1
+                movs.append((_parse_fecha(mov[0]) or p.hasta, orden, lado, mov, fijas[i] if i < len(fijas) else None,
+                             p.archivo))
+                orden += 1
+    repetidos = 0
+    for p in nuevos:
+        for lado, lista in (("C", p.creditos), ("D", p.debitos)):
+            for mov in lista:
+                k = clave(lado, mov)
+                if ya_cargados[k] > 0:  # el anual ya lo tenía (con su columna, quizás corregida a mano)
+                    ya_cargados[k] -= 1
+                    repetidos += 1
+                    continue
+                movs.append((_parse_fecha(mov[0]) or p.hasta, orden, lado, mov, None, p.archivo))
+                orden += 1
+    movs.sort(key=lambda x: (x[0], x[1]))
+
+    meses = OrderedDict()
+    for f, _, lado, mov, fija, archivo in movs:
+        meses.setdefault((f.year, f.month), []).append((lado, mov, fija, archivo))
+    # meses cubiertos por algún resumen aunque no tengan movimientos
+    for p in reales:
+        y, m = p.desde.year, p.desde.month
+        while (y, m) <= (p.hasta.year, p.hasta.month):
+            meses.setdefault((y, m), [])
+            y, m = (y, m + 1) if m < 12 else (y + 1, 1)
+
+    base = reales[0]
+    saldo = base.saldo_inicial
+    out = []
+    for (y, m) in sorted(meses):
+        items = meses[(y, m)]
+        cred = [mov for lado, mov, _, _ in items if lado == "C"]
+        deb = [mov for lado, mov, _, _ in items if lado == "D"]
+        fijas = {"C": [fj for lado, _, fj, _ in items if lado == "C"], "D": [fj for lado, _, fj, _ in items if lado == "D"]}
+        archivos = list(dict.fromkeys(a for _, _, _, a in items)) or ["(sin movimientos)"]
+        inicial = saldo
+        saldo = round(saldo + sum(x[2] for x in cred) - sum(x[2] for x in deb), 2)
+        out.append(Periodo(archivo=", ".join(archivos), titular=base.titular, desde=date(y, m, 1),
+                           hasta=date(y, m, calendar.monthrange(y, m)[1]), saldo_inicial=round(inicial, 2),
+                           saldo_final=saldo, creditos=cred, debitos=deb, banco=base.banco,
+                           fijas=fijas if any(x is not None for v in fijas.values() for x in v) else None,
+                           cuenta=base.cuenta, moneda=base.moneda))
+    advertencias = []
+    if repetidos:
+        advertencias.append(f"{repetidos} movimiento(s) de los resúmenes subidos ya estaban en el anual: no se duplican.")
+    ultimo = max(reales, key=lambda p: p.hasta)
+    if abs(saldo - ultimo.saldo_final) > 0.01:
+        advertencias.append(f"El saldo recalculado al {ultimo.hasta:%d/%m/%Y} ({saldo:,.2f}) no coincide con el saldo "
+                            f"final del último resumen ({ultimo.saldo_final:,.2f}): puede faltar un resumen intermedio.")
+    _etiquetar(out)
+    return out, advertencias
+
+
+def completar_ejercicio(periodos, cierre, descartar_fuera=False):
+    """
+    Agrega en 0 los meses del ejercicio (12 meses que terminan en `cierre`) que no tienen resumen,
+    arrastrando el saldo. Descarta meses vacíos previos (por ej. de un anual anterior) y los recalcula.
+    Con descartar_fuera=True (agrupación por fecha) quita los meses fuera del ejercicio: su movimiento ya está
+    reflejado en el saldo inicial del primer mes.
+    Devuelve (periodos ordenados y etiquetados, meses agregados, períodos reales fuera del ejercicio).
+    """
+    import calendar
+    reales = sorted([p for p in periodos if not p.vacio], key=lambda p: (p.hasta, p.desde))
+    if not reales:
+        return periodos, [], []
+    ventana = meses_ejercicio(cierre)
+    fuera = [p for p in reales if (p.hasta.year, p.hasta.month) not in set(ventana)]
+    if descartar_fuera:
+        reales = [p for p in reales if p not in fuera]
+        if not reales:
+            return [], [], fuera
+    con_resumen = {(p.hasta.year, p.hasta.month) for p in reales}
+    base = reales[0]
+    agregados = []
+    for (y, m) in ventana:
+        if (y, m) in con_resumen:
+            continue
+        agregados.append(Periodo(archivo="(sin resumen)", titular=base.titular, desde=date(y, m, 1),
+                                 hasta=date(y, m, calendar.monthrange(y, m)[1]), saldo_inicial=0.0, saldo_final=0.0,
+                                 creditos=[], debitos=[], banco=base.banco, vacio=True,
+                                 cuenta=base.cuenta, moneda=base.moneda))
+    todos = sorted(reales + agregados, key=lambda p: (p.hasta, p.desde))
+    # Saldo de los meses vacíos: el del mes anterior (o el saldo inicial del primer resumen si están antes)
+    saldo = base.saldo_inicial
+    for p in todos:
+        if p.vacio:
+            p.saldo_inicial = p.saldo_final = saldo
+        else:
+            saldo = p.saldo_final
+    _etiquetar(todos)
+    return todos, agregados, fuera
 
 
 # ---------------------------------------------------------------------------
 # 2. Clasificación
 # ---------------------------------------------------------------------------
 
+# Compra / venta de moneda extranjera: débito = compra de dólares, crédito = venta de dólares
+RE_MONEDA_EXT = r"COMPRA ?VENTA DE (DOLARES|DIVISAS|MONEDA)|(COMPRA|VENTA) DE (DOLARES|DIVISAS|MONEDA EXTRANJERA)|\bMEP\b"
+
 REGLAS_CREDITO = [
+    (r"EMBARGO", "C_EXTRA:DEVOLUCION EMBARGO"),
+    (RE_MONEDA_EXT, "C_EXTRA:VENTA MONEDA EXTRANJERA"),
+    (r"COMPENSACION ENTRE CUENTAS", "C_EXTRA:COMPENSACION ENTRE CUENTAS"),
     (r"INTERESES COMPENSATORIOS", "C_DEV_INT"),
     (r"DEV.*LEY ?25413|DEV\.? ?IMP", "C_DEV_LEY"),
     (r"DEV\.? ?COM|DEVOLUCION (DE )?COMISION", "C_DEV_COM"),
     (r"DEP\.? ?EFVO|DEPOSITO (EN )?EFECTIVO|DEP\.? EFECTIVO", "C_EFECT"),
     (r"G\.? ?DE CHEQUE|DEPOSITO DE CHEQUE|DEP\.? CHEQUE|CHEQUE DEPOSITADO", "C_CHEQUES"),
     (r"^CREDITO TRANSFERENCIA COELSA", "C_COELSA"),
+    (r"^CREDITO TRANSFERENCIA", "C_TERCEROS"),
+    (r"TRANSFERENCIAS? CASH PROVEEDORES|PAGO A PROVEEDORES|TRANSF\.? ?FONDOS ENTRE BANCOS|"
+     r"TRANSFERENCIA RECIBIDA|TRANSF\.? RECIBIDA", "C_TERCEROS"),
+    (r"ACREDITAMIENTO DE HABERES|ACREDITACION DE HABERES|ACRED\.? ?HABERES", "C_EXTRA:ACREDITACION DE HABERES"),
+    (r"PRESTAMO", "C_EXTRA:CREDITO PRESTAMO"),
     (r"^TRANSFERENCIA DE TERCEROS", "C_TERCEROS"),
     (r"CUENTA PROPIA|CTAS PROPIAS|TRANSF\.? ?PROPIAS", "C_PROPIA"),
     (r"RESCATE (FIMA|FCI|FONDO)", "C_RESCATE"),
@@ -493,6 +722,8 @@ REGLAS_CREDITO = [
 ]
 
 REGLAS_DEBITO = [
+    (r"EMBARGO", "D_EMBARGO"),
+    (RE_MONEDA_EXT, "D_EXTRA:COMPRA MONEDA EXTRANJERA"),
     (r"IMP\.? ?DEB|DEB\.? ?LEY ?25413", "D_LEY_DEB"),
     (r"IMP\.? ?CRE|CRED\.? ?LEY ?25413", "D_LEY_CRED"),
     (r"SIRCREB", "D_SIRCREB"),
@@ -503,8 +734,17 @@ REGLAS_DEBITO = [
     (r"\bAFIP\b|\bARCA\b|\bVEP\b", "D_AFIP"),
     (r"SUSCRIPCION (FIMA|FCI|FONDO)", "D_SUSC"),
     (r"RECHAZO CH|CHEQUE RECHAZADO|CH\.? RECHAZADO", "D_CH_RECH"),
-    (r"PAGO (TARJETA )?VISA", "D_VISA"),
-    (r"PAGO (TARJETA )?MASTER", "D_MASTER"),
+    # Pago del resumen de cada tarjeta ("PAGO TARJETA X" o "PAGO DE SERVICIOS X" = pago por pago de servicios)
+    (r"PAGO (DE )?(TARJETA |SERVICIOS )?(AMEX|AMERICAN EXPRESS)", "D_AMEX"),
+    (r"PAGO (DE )?(TARJETA |SERVICIOS )?NARANJA", "D_NARANJA"),
+    (r"PAGO (DE )?(TARJETA |SERVICIOS )?CABAL", "D_CABAL"),
+    (r"PAGO (DE )?(TARJETA |SERVICIOS )?DINERS", "D_DINERS"),
+    (r"PAGO (DE )?(TARJETA |SERVICIOS )?VISA", "D_VISA"),
+    (r"PAGO (DE )?(TARJETA |SERVICIOS )?MASTER", "D_MASTER"),
+    (r"COMPENSACION ENTRE CUENTAS", "D_COMPENSACION"),
+    (r"CUOTA (DE )?PRESTAMO|PRESTAMO.*CUOTA|PAGO (DE )?PRESTAMO|DEBITO PRESTAMO", "D_PRESTAMO"),
+    (r"EXTRACCION|EXTRAC\.|RETIRO (DE )?EFECTIVO|EXTR\.? ?ATM", "D_EXTRACCION"),
+    (r"^DEB\.? ?AUTOM", "DEB_AUT"),  # débito automático: una columna por entidad
     (r"COMPRA (CON TARJETA DE )?DEBITO|COMPRA T\.? ?DEB", "D_COMPRA_DEB"),
     (r"CTAS PROPIAS|CUENTA PROPIA|TRANSF\.? ?PROPIAS", "PROPIA"),
     (r"^TRANSFERENCIA A TERCEROS", "TERCEROS"),
@@ -561,16 +801,34 @@ def detectar_cuit_titular(periodos):
     return max(cuenta, key=cuenta.get) if cuenta else ""
 
 
+COLS_TRANSFERENCIA = {"C_COELSA", "C_TERCEROS", "C_PROPIA", "D_OTROS", "D_HABERES"}
+
+
+def _es_transferencia(m):
+    """Movimiento al que se le puede aplicar una contraparte identificada por el usuario."""
+    return (m.contraparte is not None or m.dudoso or m.sugerida in COLS_TRANSFERENCIA
+            or m.sugerida.startswith(("D_PROPIA:", "D_TER:", "TER?:")))
+
+
 def _identificado(mov, identificados):
     """Devuelve el identificado (dict) que coincide con el movimiento, o None."""
     d = normalizar(mov.descripcion)
     digitos = re.sub(r"\D", "", d)
+    cuit_mov = mov.contraparte.cuit if mov.contraparte and mov.contraparte.cuit else ""
+    # 1) por CUIT (el dato más seguro)
     for ident in identificados:
         cuit = re.sub(r"\D", "", str(ident.get("CUIT") or ""))
-        nombre = str(ident.get("Nombre") or "").strip()
         if cuit and len(cuit) >= 8 and cuit in digitos:
             return ident
-        if nombre and _coincide_nombre(nombre, d):
+    # 2) por nombre, sólo si el movimiento no trae CUIT: si lo trae y no coincidió, es otra persona
+    #    (ej. "Thiago Javier Frasca 20514845728" no es "FRASCAROLI GUSTAVO JAVIER" aunque compartan 2 palabras)
+    nombre_mov = mov.contraparte.nombre if mov.contraparte and mov.contraparte.nombre else d
+    for ident in identificados:
+        nombre = str(ident.get("Nombre") or "").strip()
+        cuit = re.sub(r"\D", "", str(ident.get("CUIT") or ""))
+        if not nombre or (cuit_mov and cuit and cuit_mov != cuit):
+            continue
+        if _coincide_nombre(nombre, nombre_mov):
             return ident
     return None
 
@@ -599,7 +857,7 @@ def clasificar(periodos, identificados=None, asignaciones=None, cuit_titular="",
                 mov = Movimiento(id=f"{pi}-{lado}-{i}", periodo_idx=pi, lado=lado, fecha=fecha,
                                  descripcion=desc, importe=imp, concepto=concepto_de(desc),
                                  contraparte=extraer_contraparte(desc))
-                _clasificar_auto(mov, cuit_titular, ultima_comision, p.banco)
+                _clasificar_auto(mov, cuit_titular, ultima_comision, p.banco, p.titular)
                 if mov.sugerida in ("D_GRAV21", "D_GRAV105", "D_EXENTO"):
                     ultima_comision = mov
                 elif mov.sugerida in ("D_IVA21", "D_IVA105"):
@@ -621,6 +879,8 @@ def clasificar(periodos, identificados=None, asignaciones=None, cuit_titular="",
 
     # Contrapartes identificadas por el usuario (pisan reglas automáticas)
     for m in movimientos:
+        if not _es_transferencia(m):
+            continue
         ident = _identificado(m, identificados)
         if not ident:
             continue
@@ -629,7 +889,8 @@ def clasificar(periodos, identificados=None, asignaciones=None, cuit_titular="",
             if m.lado == "C":
                 m.columna = "C_PROPIA"
             else:
-                banco = m.contraparte.banco if m.contraparte and m.contraparte.banco else "GALICIA"
+                banco = m.contraparte.banco if m.contraparte and m.contraparte.banco else \
+                    (periodos[m.periodo_idx].banco or "GALICIA")
                 m.columna = "D_PROPIA:" + banco
         else:
             nombre_col = _columna_identificado(ident)
@@ -691,18 +952,40 @@ def _fila_detalle(m):
     return "", ""
 
 
-def _clasificar_auto(mov, cuit_titular, ultima_comision, banco=""):
+def _banco_destino(mov, d, banco_cuenta):
+    """Banco de una transferencia propia: CBU/CVU o pistas del texto; si no hay datos, el banco de la cuenta
+    (y queda para revisar)."""
+    if mov.contraparte and mov.contraparte.banco:
+        return mov.contraparte.banco
+    pista = banco_por_cbu("", d)
+    if pista:
+        return pista
+    mov.dudoso, mov.motivo = True, "Transferencia propia sin CBU: se asume el mismo banco de la cuenta"
+    return banco_cuenta or "GALICIA"
+
+
+def _es_titular(cp, cuit_titular, titular):
+    """La contraparte es el propio titular: por CUIT o, si no hay CUIT, por nombre."""
+    if not cp:
+        return False
+    if cp.cuit and cuit_titular:
+        return cp.cuit == cuit_titular
+    return bool(titular and cp.nombre and _coincide_nombre(titular, cp.nombre))
+
+
+def _clasificar_auto(mov, cuit_titular, ultima_comision, banco="", titular=""):
     d = RE_RUIDO_CREDICOOP.sub("", normalizar(mov.descripcion))
     extra = REGLAS_BANCO.get(banco, {})
     if mov.lado == "C":
         for patron, clave in extra.get("C", []) + REGLAS_CREDITO:
             if re.search(patron, d):
-                if clave == "C_TERCEROS" and cuit_titular and mov.contraparte and mov.contraparte.cuit == cuit_titular:
+                if clave in ("C_TERCEROS", "C_COELSA") and _es_titular(mov.contraparte, cuit_titular, titular):
                     clave = "C_PROPIA"
                 mov.sugerida = clave
                 return
-        mov.sugerida = "C_EXTRA:" + nombre_columna_concepto(mov.descripcion)
-        mov.dudoso, mov.motivo = True, "Crédito sin regla: se crea columna propia"
+        # Igual que en débitos: va a OTROS y se revisa (desde la revisión se puede crear una columna propia)
+        mov.sugerida = "C_OTROS"
+        mov.dudoso, mov.motivo = True, "Crédito sin regla: va a OTROS (podés crear una columna nueva)"
         return
 
     for patron, clave in extra.get("D", []) + REGLAS_DEBITO:
@@ -725,17 +1008,22 @@ def _clasificar_auto(mov, cuit_titular, ultima_comision, banco=""):
         if clave == "COMISION":
             mov.sugerida = "D_GRAV21"
             return
+        if clave == "DEB_AUT":
+            resto = re.sub(r"^DEB\.? ?AUTOM\.?\s*(DE\s+SERV\.?)?\s*", "", d)
+            entidad = " ".join([w for w in resto.split() if not re.search(r"\d", w)][:4]) or "VARIOS"
+            mov.sugerida = "D_EXTRA:DEB. AUTOM. " + entidad
+            mov.dudoso, mov.motivo = True, "Débito automático: confirmá la columna (ej. AFIP si es un plan de pagos)"
+            return
         if clave == "PROPIA":
-            banco = mov.contraparte.banco if mov.contraparte and mov.contraparte.banco else "GALICIA"
-            mov.sugerida = "D_PROPIA:" + banco
+            mov.sugerida = "D_PROPIA:" + _banco_destino(mov, d, banco)
             return
         if clave == "TERCEROS":
             if "HABERES" in d:
                 mov.sugerida = "D_HABERES"
                 return
             cp = mov.contraparte
-            if cp and cuit_titular and cp.cuit == cuit_titular:
-                mov.sugerida = "D_PROPIA:" + (cp.banco or "GALICIA")
+            if _es_titular(cp, cuit_titular, titular):
+                mov.sugerida = "D_PROPIA:" + _banco_destino(mov, d, banco)
                 return
             if not cp or not cp.clave:
                 mov.sugerida = "D_OTROS"
@@ -766,10 +1054,8 @@ def construir_columnas(movimientos):
             cols.append(Columna(k, "C", k[8:], None, 1))
     cols += COLS_IMPUESTOS
     cols.append(COL_SUSC)
-    bancos = list(BANCOS_FIJOS_PROPIA)
-    for k in usadas:
-        if k.startswith("D_PROPIA:") and k[9:] not in bancos:
-            bancos.append(k[9:])
+    # Sólo los bancos que efectivamente aparecen, ordenados por monto total
+    bancos = sorted({k[9:] for k in usadas if k.startswith("D_PROPIA:")}, key=lambda b: -totales["D_PROPIA:" + b])
     cols += [Columna("D_PROPIA:" + b, "D", "TRANSFERENCIA PROPIA", b) for b in bancos]
     terceros = [k for k in usadas if k.startswith("D_TER:")]
     terceros.sort(key=lambda k: -totales[k])
@@ -886,7 +1172,7 @@ def _celda_dato(c, valor, fmt=FMT_CONT, bold=False, primera=False, ultima=False,
         c.fill = fill
 
 
-def generar_excel_anual(periodos, movimientos, columnas, datos_cuenta, incluir_detalle=True, config=None):
+def generar_excel_anual(periodos, movimientos, columnas, datos_cuenta, config=None):
     """
     datos_cuenta: dict con sociedad, cuit, ejercicio_nro, fecha_cierre (date|None), tipo_cuenta (1/2/3),
                   nro_cuenta, moneda, cbu, saldo_anterior
@@ -900,30 +1186,33 @@ def generar_excel_anual(periodos, movimientos, columnas, datos_cuenta, incluir_d
     wb._fonts.add(Font(name="Arial", sz=10))
     ws_datos = wb.active
     ws_datos.title = "DATOS CUENTAS"
-    ws_ext = wb.create_sheet("EXTRACTO")
+    ws_mov = wb.create_sheet("MOVIMIENTOS")
     anios = sorted({p.hasta.year for p in periodos})
-    nombre_resumen = str(anios[0]) if len(anios) == 1 else f"{anios[0]}-{anios[-1]}"
+    cierre = datos_cuenta.get("fecha_cierre")
+    if isinstance(cierre, (date, datetime)):
+        nombre_resumen = nombre_ejercicio(cierre)
+    else:
+        nombre_resumen = str(anios[0]) if len(anios) == 1 else f"{anios[0]}-{anios[-1]}"
     ws_res = wb.create_sheet(nombre_resumen)
 
-    _hoja_datos(ws_datos, datos_cuenta, anios[-1])
-    letra, filas_tot = _hoja_extracto(ws_ext, periodos, movimientos, columnas, incluir_detalle)
+    _hoja_datos(ws_datos, datos_cuenta, nombre_resumen)
+    _hoja_movimientos(ws_mov, periodos, movimientos, columnas)
+    ref = _ref_movimientos(columnas)
     subtitulo = datos_cuenta.get("subtitulo") or {1: "CUENTA CORRIENTE", 2: "CAJA DE AHORRO", 3: "CUENTA MERCADO PAGO"}.get(
         int(datos_cuenta.get("tipo_cuenta") or 2), "")
     totales = defaultdict(float)
     for m in movimientos:
         totales[m.columna] += m.importe
-    _hoja_resumen(ws_res, periodos, columnas, letra, filas_tot, subtitulo, totales)
+    _hoja_resumen(ws_res, periodos, columnas, ref, subtitulo, totales)
 
     usadas = {m.columna for m in movimientos}
     for hoja in dict.fromkeys(HOJA_DETALLE.values()):
         cols_hoja = [c for c in columnas if HOJA_DETALLE.get(c.clave) == hoja and c.clave in usadas]
         if cols_hoja:
-            _hoja_detalle(wb.create_sheet(hoja), hoja, periodos, movimientos, cols_hoja, letra, filas_tot)
+            _hoja_detalle(wb.create_sheet(hoja), hoja, periodos, movimientos, cols_hoja, ref)
 
-    ws_mov = wb.create_sheet("MOVIMIENTOS")
     ws_app = wb.create_sheet(HOJA_APP)
     _hoja_app(ws_app, periodos, columnas, datos_cuenta, config or {})
-    _hoja_movimientos(ws_mov, periodos, movimientos, columnas)
 
     wb.active = 2
     out = io.BytesIO()
@@ -937,8 +1226,29 @@ def generar_excel_anual(periodos, movimientos, columnas, datos_cuenta, incluir_d
 
 HOJA_APP = "_APP"
 MARCA_APP = "APP_BANCOS_RESUMEN_ANUAL"
-COLS_MOV = ["MES", "FECHA", "TIPO", "DESCRIPCION", "CONTRAPARTE", "CUIT", "IMPORTE", "COLUMNA EXTRACTO",
+COLS_MOV = ["MES", "FECHA", "TIPO", "DESCRIPCION", "CONTRAPARTE", "CUIT", "BANCO", "IMPORTE", "COLUMNA EXTRACTO",
             "PER", "LADO", "IDX"]  # las 3 últimas (ocultas) permiten reconstruir los períodos
+_LM = {n: get_column_letter(i) for i, n in enumerate(COLS_MOV, start=1)}  # letra de cada columna de MOVIMIENTOS
+
+
+def _criterio(texto):
+    """Texto literal como criterio de SUMIFS (escapa comodines y comillas)."""
+    t = str(texto).replace("~", "~~").replace("*", "~*").replace("?", "~?").replace('"', '""')
+    return f'"{t}"'
+
+
+def _ref_movimientos(columnas):
+    """
+    Devuelve ref(clave, celda_mes) -> fórmula que suma en MOVIMIENTOS los importes de esa columna y ese mes.
+    Así la hoja del año se actualiza al instante si se cambia 'COLUMNA EXTRACTO' en MOVIMIENTOS.
+    """
+    etiqueta = {c.clave: c.etiqueta for c in columnas}
+
+    def ref(clave, celda_mes):
+        imp, mes, col = _LM["IMPORTE"], _LM["MES"], _LM["COLUMNA EXTRACTO"]
+        return (f"=SUMIFS(MOVIMIENTOS!${imp}:${imp},MOVIMIENTOS!${mes}:${mes},{celda_mes},"
+                f"MOVIMIENTOS!${col}:${col},{_criterio(etiqueta[clave])})")
+    return ref
 
 
 def _json_a_celdas(ws, fila, clave, obj):
@@ -954,7 +1264,8 @@ def _json_a_celdas(ws, fila, clave, obj):
 def _hoja_app(ws, periodos, columnas, datos_cuenta, config):
     ws["A1"], ws["B1"] = MARCA_APP, 1
     periodos_json = [dict(archivo=p.archivo, titular=p.titular, desde=p.desde.isoformat(), hasta=p.hasta.isoformat(),
-                          saldo_inicial=p.saldo_inicial, saldo_final=p.saldo_final, banco=p.banco) for p in periodos]
+                          saldo_inicial=p.saldo_inicial, saldo_final=p.saldo_final, banco=p.banco,
+                          vacio=p.vacio, cuenta=p.cuenta, moneda=p.moneda) for p in periodos]
     dc = {k: (v.isoformat() if isinstance(v, (date, datetime)) else v) for k, v in datos_cuenta.items()}
     fila = 2
     fila = _json_a_celdas(ws, fila, "PERIODOS", periodos_json)
@@ -974,8 +1285,8 @@ def _hoja_movimientos(ws, periodos, movimientos, columnas):
     etiqueta = {c.clave: c.etiqueta for c in columnas}
     ws["A1"] = "MOVIMIENTOS"
     ws["A1"].font = _font(14, True)
-    ws["A2"] = ("Un renglón por movimiento cargado por la app. Para corregir la clasificación cambiá 'COLUMNA EXTRACTO': "
-                "se respeta la próxima vez que se agregue un mes a este anual con la app.")
+    ws["A2"] = ("Un renglón por movimiento. Para corregir la clasificación cambiá 'COLUMNA EXTRACTO': la hoja del año "
+                "se actualiza al instante y la app lo respeta cuando se le agregan meses a este anual.")
     ws["A2"].font = _font(9, italic=True)
     h = 4
     for j, t in enumerate(COLS_MOV, start=1):
@@ -991,29 +1302,35 @@ def _hoja_movimientos(ws, periodos, movimientos, columnas):
     fila = h + 1
     for m in sorted(movimientos, key=orden):
         cp = m.contraparte
-        valores = [periodos[m.periodo_idx].etiqueta, m.fecha, "Crédito" if m.lado == "C" else "Débito", m.descripcion,
-                   (cp.display if cp else "") or None, (cp.cuit if cp else "") or None, m.importe,
-                   etiqueta.get(m.columna, m.columna), m.periodo_idx, m.lado, int(m.id.rsplit("-", 1)[1])]
-        for j, v in enumerate(valores, start=1):
-            c = ws.cell(fila, j, v)
+        valores = {"MES": periodos[m.periodo_idx].etiqueta, "FECHA": m.fecha,
+                   "TIPO": "Crédito" if m.lado == "C" else "Débito", "DESCRIPCION": m.descripcion,
+                   "CONTRAPARTE": (cp.display if cp else "") or None, "CUIT": (cp.cuit if cp else "") or None,
+                   "BANCO": (cp.banco if cp else "") or None, "IMPORTE": m.importe,
+                   "COLUMNA EXTRACTO": etiqueta.get(m.columna, m.columna), "PER": m.periodo_idx, "LADO": m.lado,
+                   "IDX": int(m.id.rsplit("-", 1)[1])}
+        for j, nombre in enumerate(COLS_MOV, start=1):
+            c = ws.cell(fila, j, valores[nombre])
             c.font = _font(9)
             c.border = _brd("thin", "thin", "thin", "thin")
-        ws.cell(fila, 2).number_format = "@"
-        ws.cell(fila, 6).number_format = "@"
-        ws.cell(fila, 7).number_format = FMT_NUM
+        ws[f"{_LM['FECHA']}{fila}"].number_format = "@"
+        ws[f"{_LM['CUIT']}{fila}"].number_format = "@"
+        ws[f"{_LM['IMPORTE']}{fila}"].number_format = FMT_NUM
         fila += 1
 
     if fila > h + 1:
         dv = DataValidation(type="list", formula1=f"='{HOJA_APP}'!$D$2:$D${len(columnas) + 1}", allow_blank=False,
                             showErrorMessage=True, errorTitle="Columna inválida",
-                            error="Elegí una de las columnas del EXTRACTO de la lista.")
+                            error="Elegí una de las columnas de la lista.")
         ws.add_data_validation(dv)
-        dv.add(f"H{h + 1}:H{fila - 1}")
-        ws.auto_filter.ref = f"A{h}:K{fila - 1}"
-    for col, w in zip("ABCDEFGHIJK", (14, 11, 9, 70, 32, 14, 15, 42, 5, 5, 5)):
-        ws.column_dimensions[col].width = w
-    for col in "IJK":
-        ws.column_dimensions[col].hidden = True
+        col = _LM["COLUMNA EXTRACTO"]
+        dv.add(f"{col}{h + 1}:{col}{fila - 1}")
+        ws.auto_filter.ref = f"A{h}:{_LM[COLS_MOV[-1]]}{fila - 1}"
+    anchos = {"MES": 14, "FECHA": 11, "TIPO": 9, "DESCRIPCION": 70, "CONTRAPARTE": 32, "CUIT": 14, "BANCO": 18,
+              "IMPORTE": 15, "COLUMNA EXTRACTO": 42, "PER": 5, "LADO": 5, "IDX": 5}
+    for nombre, w in anchos.items():
+        ws.column_dimensions[_LM[nombre]].width = w
+    for nombre in ("PER", "LADO", "IDX"):
+        ws.column_dimensions[_LM[nombre]].hidden = True
     ws.freeze_panes = f"A{h + 1}"
 
 
@@ -1085,7 +1402,8 @@ def leer_anual_app(nombre_archivo, contenido):
                     desde=date.fromisoformat(pj["desde"]), hasta=date.fromisoformat(pj["hasta"]),
                     saldo_inicial=pj["saldo_inicial"], saldo_final=pj["saldo_final"],
                     creditos=[x[1:4] for x in cred], debitos=[x[1:4] for x in deb], banco=pj.get("banco", "GALICIA"),
-                    fijas={"C": [x[4] for x in cred], "D": [x[4] for x in deb]})
+                    fijas={"C": [x[4] for x in cred], "D": [x[4] for x in deb]}, vacio=bool(pj.get("vacio")),
+                    cuenta=pj.get("cuenta", ""), moneda=pj.get("moneda", "$"))
         periodos.append(p)
     return {"periodos": periodos, "datos_cuenta": dc, "config": config, "advertencias": advertencias}
 
@@ -1193,108 +1511,23 @@ def _hoja_datos(ws, dc, anio):
     ws.page_setup.orientation = "landscape"
 
 
-def _hoja_extracto(ws, periodos, movimientos, columnas, incluir_detalle):
-    letra = {c.clave: get_column_letter(i + 2) for i, c in enumerate(columnas)}
-    ncols = len(columnas) + 1
-
-    # Encabezado
-    a1 = ws.cell(1, 1, "MES")
-    ws.merge_cells("A1:A2")
-    a1.font = _font(8, True)
-    a1.alignment = Alignment(horizontal="center", vertical="center")
-    a1.border = _brd("medium", "medium", "medium", "medium")
-    ws.cell(2, 1).border = _brd("medium", "medium", None, "medium")
-    items = [(g, [c.sub for c in cs] if cs[0].sub else None) for g, cs in _grupos(columnas)]
-    _header_2_filas(ws, 1, 2, items)
-    a1.number_format = "mm/yy"
-    for col in range(2, len(columnas) + 2):
-        ws.cell(1, col).number_format = "0.00"
-        ws.cell(2, col).number_format = "0.00"
-    ws.row_dimensions[1].height = 22.5
-    ws.row_dimensions[2].height = 23.25
-    ws.freeze_panes = "B3"
-    ley = [letra[k] for k in ("D_LEY_DEB", "D_LEY_CRED") if k in letra]
-
-    por_periodo = defaultdict(lambda: defaultdict(list))
-    for m in movimientos:
-        por_periodo[m.periodo_idx][m.columna].append(m)
-
-    filas_tot = []
-    fila = 3
-    for pi, p in enumerate(periodos):
-        # Fila de mes
-        for col in range(1, ncols + 1):
-            c = ws.cell(fila, col, p.etiqueta)
-            c.font = _font(10, True)
-            c.fill = FILL_MES
-            c.number_format = "mm/yy"
-        ws.row_dimensions[fila].height = 13.5
-        datos = por_periodo[pi]
-        n = max([len(v) for v in datos.values()] + [0])
-        n_filas = max(8, n + 3)  # como la planilla original: bloque mínimo de 8 filas, con renglones libres
-        ini = fila + 1
-        fin = ini + n_filas - 1
-        for r in range(ini, fin + 1):
-            ca = ws.cell(r, 1)
-            ca.font, ca.number_format, ca.alignment = _font(10, True), "mm/yy", Alignment(horizontal="center")
-            for col in range(2, ncols + 1):
-                ws.cell(r, col).number_format = FMT_NUM
-            if len(ley) == 2:  # recuadro de IMP LEY 25413 (S/DEB - S/CRED)
-                t = "medium" if r == ini else "thin"
-                b = "medium" if r == fin else "thin"
-                ws[f"{ley[0]}{r}"].border = _brd("medium", "thin", t, b)
-                ws[f"{ley[1]}{r}"].border = _brd("thin", "medium", t, b)
-        for c in columnas:
-            movs = datos.get(c.clave, [])
-            col = columnas.index(c) + 2
-            for j, m in enumerate(movs):
-                cell = ws.cell(ini + j, col, m.importe)
-                cell.number_format = FMT_NUM
-                cell.font = _font(10)
-                if incluir_detalle:
-                    com = Comment(f"{m.fecha} - {m.descripcion}", "Resumen anual")
-                    com.width, com.height = 320, 60
-                    cell.comment = com
-        tot = fin + 1
-        ws.cell(tot, 1, "TOTALES")
-        for col in range(1, ncols + 1):
-            c = ws.cell(tot, col)
-            c.font = _font(10, True)
-            c.fill = FILL_TOT
-            if col == 1:
-                c.alignment = Alignment(horizontal="center")
-                c.number_format = "mm/yy"
-            else:
-                L = get_column_letter(col)
-                c.value = f"=SUM({L}{ini}:{L}{fin})"
-                c.number_format = FMT_NUM
-        filas_tot.append(tot)
-        fila = tot + 3
-
-    ws.column_dimensions["A"].width = 13
-    for i, c in enumerate(columnas):
-        texto = c.sub or c.grupo
-        ws.column_dimensions[get_column_letter(i + 2)].width = max(16, min(24, len(texto) * 0.95 + 3))
-    ws.sheet_view.zoomScale = 70
-    return letra, filas_tot
-
-
 FILL_ERROR = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")
 
 
-def _hoja_detalle(ws, hoja, periodos, movimientos, columnas, letra, filas_tot):
+def _hoja_detalle(ws, hoja, periodos, movimientos, columnas, ref):
     """
-    Una tabla por columna del EXTRACTO: filas = contraparte / marca, columnas = períodos + TOTAL.
-    La fila CONTROL compara cada total contra la fila TOTALES del EXTRACTO (debe dar 0).
+    Una tabla por columna: filas = contraparte / marca, columnas = períodos + TOTAL.
+    La fila CONTROL compara cada total contra la hoja MOVIMIENTOS (debe dar 0; si se reclasificó algo
+    en MOVIMIENTOS, marca la diferencia hasta que se regenere el anual con la app).
     """
     L = get_column_letter
     n = len(periodos)
     con_cuit = hoja == "TERCEROS"
-    c0 = 3 if con_cuit else 2          # primera columna de importes
+    c0 = 4 if con_cuit else 2          # primera columna de importes (TERCEROS: nombre, CUIT, BANCO)
     c_tot = c0 + n
     ws["A1"] = f"DETALLE {hoja}"
     ws["A1"].font = _font(14, True)
-    ws["A2"] = "Cada tabla despliega una columna del EXTRACTO. La fila CONTROL debe dar 0."
+    ws["A2"] = "Cada tabla despliega una columna de la hoja del año. La fila CONTROL (contra MOVIMIENTOS) debe dar 0."
     ws["A2"].font = _font(9, italic=True)
 
     fila = 4
@@ -1305,7 +1538,8 @@ def _hoja_detalle(ws, hoja, periodos, movimientos, columnas, letra, filas_tot):
         for col in range(2, c_tot + 1):
             ws.cell(fila, col).fill = FILL_MES
         fila += 1
-        heads = ["CONTRAPARTE" if con_cuit else "MARCA"] + (["CUIT"] if con_cuit else []) + \
+        fila_heads = fila
+        heads = ["CONTRAPARTE" if con_cuit else "MARCA"] + (["CUIT", "BANCO"] if con_cuit else []) + \
                 [p.etiqueta for p in periodos] + ["TOTAL"]
         for j, h in enumerate(heads):
             hc = ws.cell(fila, 1 + j, h)
@@ -1320,8 +1554,10 @@ def _hoja_detalle(ws, hoja, periodos, movimientos, columnas, letra, filas_tot):
                 continue
             k = m.detalle_cuit or m.detalle
             if k not in agg:
-                agg[k] = {"nombre": m.detalle, "cuit": m.detalle_cuit, "imp": [0.0] * n}
+                agg[k] = {"nombre": m.detalle, "cuit": m.detalle_cuit, "imp": [0.0] * n, "bancos": defaultdict(float)}
             agg[k]["imp"][m.periodo_idx] = round(agg[k]["imp"][m.periodo_idx] + m.importe, 2)
+            if m.contraparte and m.contraparte.banco:
+                agg[k]["bancos"][m.contraparte.banco] += m.importe
             if not agg[k]["nombre"] and m.detalle:
                 agg[k]["nombre"] = m.detalle
         filas = sorted(agg.values(), key=lambda a: -sum(a["imp"]))
@@ -1332,7 +1568,11 @@ def _hoja_detalle(ws, hoja, periodos, movimientos, columnas, letra, filas_tot):
             ws.cell(fila, 1).border = _brd("medium", "thin", "thin", "thin")
             if con_cuit:
                 cc = ws.cell(fila, 2, a["cuit"] or None)
-                cc.font, cc.border, cc.number_format = _font(10), _brd("thin", "medium", "thin", "thin"), "@"
+                cc.font, cc.border, cc.number_format = _font(10), _brd("thin", "thin", "thin", "thin"), "@"
+                # Si la misma contraparte usó varios bancos, se listan todos (el de mayor monto primero)
+                bancos = sorted(a["bancos"], key=lambda b: -a["bancos"][b])
+                cb = ws.cell(fila, 3, ", ".join(bancos) or None)
+                cb.font, cb.border = _font(10), _brd("thin", "medium", "thin", "thin")
             for pi in range(n):
                 v = a["imp"][pi]
                 cell = ws.cell(fila, c0 + pi, v if v else None)
@@ -1353,14 +1593,14 @@ def _hoja_detalle(ws, hoja, periodos, movimientos, columnas, letra, filas_tot):
         fila_total = fila
         fila += 1
 
-        # CONTROL contra EXTRACTO
-        ws.cell(fila, 1, "CONTROL vs EXTRACTO").font = _font(9, True, True)
+        # CONTROL contra MOVIMIENTOS
+        ws.cell(fila, 1, "CONTROL vs MOVIMIENTOS").font = _font(9, True, True)
         for pi in range(n):
             col = c0 + pi
-            cell = ws.cell(fila, col, f"=ROUND({L(col)}{fila_total}-EXTRACTO!{letra[c.clave]}{filas_tot[pi]},2)")
+            suma = ref(c.clave, f"{L(col)}${fila_heads}")[1:]
+            cell = ws.cell(fila, col, f"=ROUND({L(col)}{fila_total}-{suma},2)")
             cell.number_format, cell.font = FMT_NUM, _font(9, italic=True)
-        refs = "+".join(f"EXTRACTO!{letra[c.clave]}{filas_tot[pi]}" for pi in range(n))
-        cell = ws.cell(fila, c_tot, f"=ROUND({L(c_tot)}{fila_total}-({refs}),2)")
+        cell = ws.cell(fila, c_tot, f"=ROUND(SUM({L(c0)}{fila}:{L(c_tot - 1)}{fila}),2)")
         cell.number_format, cell.font = FMT_NUM, _font(9, True, True)
         ws.conditional_formatting.add(f"{L(c0)}{fila}:{L(c_tot)}{fila}",
                                       CellIsRule(operator="notEqual", formula=["0"], fill=FILL_ERROR,
@@ -1370,20 +1610,22 @@ def _hoja_detalle(ws, hoja, periodos, movimientos, columnas, letra, filas_tot):
     ws.column_dimensions["A"].width = 42
     if con_cuit:
         ws.column_dimensions["B"].width = 14
+        ws.column_dimensions["C"].width = 18
     for col in range(c0, c_tot + 1):
         ws.column_dimensions[L(col)].width = 15
     ws.freeze_panes = f"{L(c0)}4"
     ws.sheet_view.zoomScale = 85
 
 
-def _hoja_resumen(ws, periodos, columnas, letra, filas_tot, subtitulo="", totales=None):
+def _hoja_resumen(ws, periodos, columnas, ref, subtitulo="", totales=None):
     n = len(periodos)
     col_c = [c for c in columnas if c.seccion == 1 and c.lado == "C"]
     col_d2 = [c for c in columnas if c.seccion == 2]
     imp = {c.clave: c for c in COLS_IMPUESTOS}
 
-    def ext(clave, pi):
-        return f"=EXTRACTO!{letra[clave]}{filas_tot[pi]}"
+    def ext(clave, fila):
+        """Suma en MOVIMIENTOS de esa columna para el mes de la fila (celda A)."""
+        return ref(clave, f"$A{fila}")
 
     # ---------- Sección 1: créditos + impuestos ----------
     s1_head = 5
@@ -1391,9 +1633,10 @@ def _hoja_resumen(ws, periodos, columnas, letra, filas_tot, subtitulo="", totale
     s1_tot = s1_ini + n
     nc = len(col_c)
     c_total = 2 + nc            # TOTAL CREDITO
-    c_imp = c_total + 1         # IMP LEY 25413
-    c_exento, c_grav, c_ivacf = c_imp + 1, c_imp + 2, c_imp + 3
-    c_perc = [c_imp + 4, c_imp + 5, c_imp + 6, c_imp + 7]  # PERCEP IVA, PERC IIBB, SIRCREB, AFIP
+    c_imp = c_total + 1         # IMP LEY 25413 S/DEB
+    c_imp2 = c_total + 2        # IMP LEY 25413 S/CRED (siempre se crean las dos, aunque estén en 0)
+    c_exento, c_grav, c_ivacf = c_imp2 + 1, c_imp2 + 2, c_imp2 + 3
+    c_perc = [c_imp2 + 4, c_imp2 + 5, c_imp2 + 6, c_imp2 + 7]  # PERCEP IVA, PERC IIBB, SIRCREB, AFIP
     ultima_s1 = c_perc[-1]
 
     # ---------- Sección 2: débitos ----------
@@ -1418,7 +1661,8 @@ def _hoja_resumen(ws, periodos, columnas, letra, filas_tot, subtitulo="", totale
             return {"izq": "medium", "der": "thin"}
         if col == c_total:
             return {"izq": "medium", "der": None}
-        return {c_exento: {"izq": "medium", "der": "thin"}, c_grav: {"izq": "thin", "der": "thin"},
+        return {c_imp: {"izq": "medium", "der": "thin"}, c_imp2: {"izq": "thin", "der": "medium"},
+                c_exento: {"izq": "medium", "der": "thin"}, c_grav: {"izq": "thin", "der": "thin"},
                 c_ivacf: {"izq": "thin", "der": "medium"}}.get(col, {})
 
     # Títulos
@@ -1451,20 +1695,19 @@ def _hoja_resumen(ws, periodos, columnas, letra, filas_tot, subtitulo="", totale
         c = ws.cell(fila, 1, "MES")
         ws.merge_cells(start_row=fila, start_column=1, end_row=fila + 1, end_column=1)
         c.font = _font(8, True)
-        c.alignment = Alignment(horizontal="center", vertical="center")
+        c.alignment = Alignment(horizontal="center", vertical="bottom")  # como la original: "MES" abajo
         c.border = _brd("medium", "medium", "medium", "medium")
         ws.cell(fila + 1, 1).border = _brd("medium", "medium", None, "medium")
 
     def ref_header(cs):
-        """Encabezados que referencian a EXTRACTO (como la planilla original)."""
+        """Encabezados de dos filas: grupo y, si corresponde, sub-columna."""
         items = []
         for g, grupo_cols in _grupos(cs):
             primera = grupo_cols[0]
-            texto = f"=+EXTRACTO!{letra[primera.clave]}1"
             if primera.sub:
-                items.append((texto, [f"=+EXTRACTO!{letra[c.clave]}2" for c in grupo_cols]))
+                items.append((primera.grupo, [c.sub for c in grupo_cols]))
             else:
-                items.append((texto, None))
+                items.append((primera.grupo, None))
         return items
 
     def fila_label(fila, texto, ultima=False, total=False):
@@ -1476,9 +1719,13 @@ def _hoja_resumen(ws, periodos, columnas, letra, filas_tot, subtitulo="", totale
     # ---- Sección 1
     mes_header(s1_head)
     items = ref_header(col_c)
-    items += [("TOTAL", ["CREDITO"]), ("IMP", ["LEY 25413"]), ("GTOS BANCARIOS", ["EXENTO", "GRAV", "IVA CF"])]
+    items += [("TOTAL", ["CREDITO"]), ("IMP LEY 25413", ["S/DEB", "S/CRED"]),
+              ("GTOS BANCARIOS", ["EXENTO", "GRAV", "IVA CF"])]
     items += ref_header([imp["D_PERC_IVA"], imp["D_PERC_IIBB"], imp["D_SIRCREB"], imp["D_AFIP"]])
     _header_2_filas(ws, s1_head, 2, items)
+    # Bordes de encabezado como la original: TOTAL CREDITO abierto a la derecha
+    ws.cell(s1_head, c_total).border = _brd("medium", None, "medium", None)
+    ws.cell(s1_head + 1, c_total).border = _brd("medium", None, None, "medium")
 
     for pi, p in enumerate(periodos):
         r = s1_ini + pi
@@ -1486,14 +1733,15 @@ def _hoja_resumen(ws, periodos, columnas, letra, filas_tot, subtitulo="", totale
         kw = dict(primera=pi == 0, ultima=pi == n - 1)
         fila_label(r, p.etiqueta, ultima=pi == n - 1)
         for j, c in enumerate(col_c):
-            _celda_dato(ws.cell(r, 2 + j), ext(c.clave, pi), **kw, **laterales_s1(2 + j))
+            _celda_dato(ws.cell(r, 2 + j), ext(c.clave, r), **kw, **laterales_s1(2 + j))
         _celda_dato(ws.cell(r, c_total), f"=SUM(B{r}:{L(c_total - 1)}{r})", **kw, **laterales_s1(c_total))
-        _celda_dato(ws.cell(r, c_imp), f"=SUM(G{r3}:H{r3})", **kw)
-        _celda_dato(ws.cell(r, c_exento), ext("D_EXENTO", pi), **kw, **laterales_s1(c_exento))
+        _celda_dato(ws.cell(r, c_imp), f"=G{r3}", **kw, **laterales_s1(c_imp))     # S/DEB (sección 3)
+        _celda_dato(ws.cell(r, c_imp2), f"=H{r3}", **kw, **laterales_s1(c_imp2))   # S/CRED (sección 3)
+        _celda_dato(ws.cell(r, c_exento), ext("D_EXENTO", r), **kw, **laterales_s1(c_exento))
         _celda_dato(ws.cell(r, c_grav), f"=B{r3}+D{r3}", **kw, **laterales_s1(c_grav))
         _celda_dato(ws.cell(r, c_ivacf), f"=C{r3}+E{r3}", **kw, **laterales_s1(c_ivacf))
         for col, clave in zip(c_perc, ("D_PERC_IVA", "D_PERC_IIBB", "D_SIRCREB", "D_AFIP")):
-            _celda_dato(ws.cell(r, col), ext(clave, pi), **kw)
+            _celda_dato(ws.cell(r, col), ext(clave, r), **kw)
     fila_label(s1_tot, "TOTALES", total=True)
     for col in range(2, ultima_s1 + 1):
         _celda_dato(ws.cell(s1_tot, col), f"=SUM({L(col)}{s1_ini}:{L(col)}{s1_tot - 1})", total=True,
@@ -1503,21 +1751,28 @@ def _hoja_resumen(ws, periodos, columnas, letra, filas_tot, subtitulo="", totale
     mes_header(s2_head)
     items = ref_header(col_d2) + [("TOTAL", ["DEBITOS"]), ("SALDO", ["S/BCO."])]
     _header_2_filas(ws, s2_head, 2, items)
+    # TOTAL DEBITOS sin líneas laterales (como la original); SALDO recuadrado sin línea entre sus 2 filas
+    ws.cell(s2_head, c_totdeb).border = _brd(None, None, "medium", None)
+    ws.cell(s2_head + 1, c_totdeb).border = _brd(None, None, None, "medium")
+    ws.cell(s2_head, c_saldo).border = _brd("medium", "medium", "medium", None)
+    ws.cell(s2_head + 1, c_saldo).border = _brd("medium", "medium", None, "medium")
+    sin_laterales = {"izq": None, "der": None}
     for pi, p in enumerate(periodos):
         r = s2_ini + pi
         r1 = s1_ini + pi
         kw = dict(primera=pi == 0, ultima=pi == n - 1)
         fila_label(r, p.etiqueta, ultima=pi == n - 1)
         for j, c in enumerate(col_d2):
-            _celda_dato(ws.cell(r, 2 + j), ext(c.clave, pi), **kw)
+            _celda_dato(ws.cell(r, 2 + j), ext(c.clave, r), **kw)
         _celda_dato(ws.cell(r, c_totdeb),
-                    f"=SUM({L(c_imp)}{r1}:{L(ultima_s1)}{r1})+SUM(B{r}:{L(c_totdeb - 1)}{r})", **kw)
+                    f"=SUM({L(c_imp)}{r1}:{L(ultima_s1)}{r1})+SUM(B{r}:{L(c_totdeb - 1)}{r})", **kw, **sin_laterales)
         anterior = celda_saldo_ant if pi == 0 else f"{L(c_saldo)}{r - 1}"
         _celda_dato(ws.cell(r, c_saldo), f"={anterior}+{L(c_total)}{r1}-{L(c_totdeb)}{r}",
                     bold=True, fill=FILL_SALDO, **kw)
     fila_label(s2_tot, "TOTALES", total=True)
     for col in range(2, c_totdeb + 1):
-        _celda_dato(ws.cell(s2_tot, col), f"=SUM({L(col)}{s2_ini}:{L(col)}{s2_tot - 1})", total=True)
+        _celda_dato(ws.cell(s2_tot, col), f"=SUM({L(col)}{s2_ini}:{L(col)}{s2_tot - 1})", total=True,
+                    **(sin_laterales if col == c_totdeb else {}))
     _celda_dato(ws.cell(s2_tot, c_saldo), f"={L(c_saldo)}{s2_tot - 1}", bold=True, total=True, fill=FILL_SALDO)
 
     # ---- Sección 3
@@ -1527,24 +1782,44 @@ def _hoja_resumen(ws, periodos, columnas, letra, filas_tot, subtitulo="", totale
                                      ("GTO", ["BCO"]), ("TOTAL", ["GTO BCO"])], font_size=10)
     ws.cell(s3_head, 7).fill = FILL_MES
     ws.cell(s3_head + 1, 10).fill = FILL_MES
+    # Laterales de la sección 3 como la original: cada par GRAV/IVA recuadrado, IMP LEY 25413 con línea
+    # doble entre 33% GCIA y GTO TOTAL, y GTO BCO / TOTAL GTO BCO recuadrados.
+    lat3 = {2: ("medium", "thin"), 3: ("thin", "medium"), 4: ("medium", "thin"), 5: ("thin", "medium"),
+            7: ("medium", "thin"), 8: ("thin", "thin"), 9: (None, "double"), 10: ("double", "medium"),
+            11: ("medium", "medium"), 12: ("medium", "medium")}
+    for col, (izq, der) in lat3.items():
+        if col not in (11, 12):  # GTO / TOTAL: encabezado sin línea entre sus 2 filas
+            ws.cell(s3_head + 1, col).border = _brd(izq, der, "thin", "medium")
+        else:
+            ws.cell(s3_head, col).border = _brd(None, "medium", "medium", None)
+            ws.cell(s3_head + 1, col).border = _brd(None, "medium", None, "medium")
+    for col in (2, 3, 4, 5):
+        izq, der = lat3[col]
+        ws.cell(s3_head, col).border = _brd(izq, der, "medium", None)
+        ws.cell(s3_head + 1, col).border = _brd(izq, der, None, "medium")
+    ws.cell(s3_head, 1).border = _brd("medium", None, "medium", None)
+    ws.cell(s3_head + 1, 1).border = _brd("medium", None, None, "medium")
     for pi in range(n):
         r = s3_ini + pi
         r1 = s1_ini + pi
         kw = dict(primera=pi == 0, ultima=pi == n - 1)
         fila_label(r, f"=A{r1}", ultima=pi == n - 1)
         for col, clave in zip((2, 3, 4, 5, 7, 8), ("D_GRAV21", "D_IVA21", "D_GRAV105", "D_IVA105", "D_LEY_DEB", "D_LEY_CRED")):
-            _celda_dato(ws.cell(r, col), ext(clave, pi), **kw)
-        _celda_dato(ws.cell(r, 9), f"=+(G{r}+H{r})*33%", **kw)
-        _celda_dato(ws.cell(r, 10), f"=+G{r}+H{r}-I{r}", **kw)
+            _celda_dato(ws.cell(r, col), ext(clave, r), **kw, izq=lat3[col][0], der=lat3[col][1])
+        _celda_dato(ws.cell(r, 9), f"=+(G{r}+H{r})*33%", **kw, izq=lat3[9][0], der=lat3[9][1])
+        _celda_dato(ws.cell(r, 10), f"=+G{r}+H{r}-I{r}", **kw, izq=lat3[10][0], der=lat3[10][1])
         _celda_dato(ws.cell(r, 11), f"=SUM({L(c_exento)}{r1}:{L(c_grav)}{r1})", **kw)
         _celda_dato(ws.cell(r, 12), f"=+J{r}+K{r}", **kw)
     fila_label(s3_tot, "TOTALES", total=True)
     for col in (2, 3, 4, 5, 7, 8, 9, 10, 11, 12):
-        _celda_dato(ws.cell(s3_tot, col), f"=SUM({L(col)}{s3_ini}:{L(col)}{s3_tot - 1})", total=True)
+        _celda_dato(ws.cell(s3_tot, col), f"=SUM({L(col)}{s3_ini}:{L(col)}{s3_tot - 1})", total=True,
+                    izq=lat3[col][0], der=lat3[col][1])
 
-    # Formato condicional de la planilla original: celdas en 0 -> fondo verde claro, número violeta
+    # Formato condicional de la planilla original: celdas en 0 -> fondo rosa claro, número violeta.
+    # En la original es el color de tema "acento 6" (C9211E, tema LibreOffice) aclarado 80% = F8CFCE; se usa el
+    # RGB explícito porque el tema por defecto de openpyxl/Office tiene otro acento 6 (verde).
     regla_cero = CellIsRule(operator="equal", formula=["0"], font=Font(name="Arial", color="800080"),
-                            fill=PatternFill(start_color="E2EFDA", end_color="E2EFDA", fill_type="solid"))
+                            fill=PatternFill(start_color="F8CFCE", end_color="F8CFCE", fill_type="solid"))
     rangos = [f"B{s1_head}:{L(c_total - 1)}{s1_tot}", f"{L(c_imp)}{s1_ini}:{L(ultima_s1)}{s1_tot}",
               f"B{s2_head}:{L(c_totdeb - 1)}{s2_tot}"]
     ws.conditional_formatting.add(" ".join(rangos), regla_cero)
@@ -1562,7 +1837,7 @@ def _hoja_resumen(ws, periodos, columnas, letra, filas_tot, subtitulo="", totale
     for col, v in ([(2 + j, T.get(c.clave, 0)) for j, c in enumerate(col_c)] +
                    [(2 + j, T.get(c.clave, 0)) for j, c in enumerate(col_d2)] +
                    [(c_total, tot_cred), (c_totdeb, tot_deb), (c_saldo, max(tot_cred, tot_deb)),
-                    (c_imp, T.get("D_LEY_DEB", 0) + T.get("D_LEY_CRED", 0)), (c_exento, T.get("D_EXENTO", 0)),
+                    (c_imp, T.get("D_LEY_DEB", 0)), (c_imp2, T.get("D_LEY_CRED", 0)), (c_exento, T.get("D_EXENTO", 0)),
                     (c_grav, T.get("D_GRAV21", 0) + T.get("D_GRAV105", 0)),
                     (c_ivacf, T.get("D_IVA21", 0) + T.get("D_IVA105", 0))] +
                    [(col, T.get(k, 0)) for col, k in zip(c_perc, ("D_PERC_IVA", "D_PERC_IIBB", "D_SIRCREB", "D_AFIP"))] +
@@ -1571,10 +1846,20 @@ def _hoja_resumen(ws, periodos, columnas, letra, filas_tot, subtitulo="", totale
                    [(col, T.get("D_LEY_DEB", 0) + T.get("D_LEY_CRED", 0) + T.get("D_GRAV21", 0) + T.get("D_EXENTO", 0))
                     for col in (9, 10, 11, 12)]):
         mayor[col] = max(mayor[col], abs(v))
+    # Que ninguna palabra de los encabezados de una sola columna se corte (ej. "COMPENSATORIOS")
+    multi = {(r, c) for rng in ws.merged_cells.ranges if rng.max_col > rng.min_col
+             for r in range(rng.min_row, rng.max_row + 1) for c in range(rng.min_col, rng.max_col + 1)}
+    palabra = defaultdict(int)
+    for r in (s1_head, s1_head + 1, s2_head, s2_head + 1):
+        for col in range(2, ult + 1):
+            v = ws.cell(r, col).value
+            if isinstance(v, str) and not v.startswith("=") and (r, col) not in multi:
+                palabra[col] = max([palabra[col]] + [len(w) for w in v.split()])
     for col in range(1, ult + 1):
         base = anchos[col - 1] if col <= len(anchos) else 14
         necesario = len(f"{mayor[col]:,.2f}") * 1.05 + 3 if mayor[col] else 0
-        ws.column_dimensions[L(col)].width = round(max(base, necesario), 2)
+        por_texto = palabra[col] * 1.05 + 2 if palabra[col] else 0  # Arial 8 negrita
+        ws.column_dimensions[L(col)].width = round(max(base, necesario, por_texto), 2)
     for r, h in {1: 25.5, 2: 18.75, 3: 16.5, 4: 16.5, s1_head: 21, s1_head + 1: 24,
                  s2_head: 21, s2_head + 1: 24, s3_head + 1: 15}.items():
         ws.row_dimensions[r].height = h

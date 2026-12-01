@@ -135,34 +135,44 @@ def render(banco="GALICIA"):
         if not ver_todos:
             st.caption("Elegí la columna de cada uno (viene propuesta la más probable). Lo que confirmes queda "
                        "guardado para este cliente y no se vuelve a preguntar.")
-        opciones = [c.etiqueta for c in planilla.columnas]
-        df = pd.DataFrame([{
-            "i": asigs.index(a), "Mes": ga.MESES[periodos[a.mov.periodo_idx].hasta.month - 1], "Fecha": a.mov.fecha,
-            "Lado": "Crédito" if a.mov.lado == "C" else "Débito", "Descripción": a.mov.descripcion,
-            "Importe": a.mov.importe, "Motivo": a.motivo or a.origen, "Columna": a.col.etiqueta,
-        } for a in lista])
+        # Una tabla por lado: el desplegable de cada una sólo ofrece columnas de su naturaleza
+        ediciones = []
         with st.form("cm_form"):
-            ed = st.data_editor(df, hide_index=True, use_container_width=True, key=f"cm_ed_{ss['cm_ver']}",
-                                disabled=["i", "Mes", "Fecha", "Lado", "Descripción", "Importe", "Motivo"],
-                                column_config={"i": None,
-                                               "Importe": st.column_config.NumberColumn(format="%.2f"),
-                                               "Columna": st.column_config.SelectboxColumn(options=opciones, width="large")})
+            for lado, titulo in (("C", "Créditos"), ("D", "Débitos")):
+                del_lado = [a for a in lista if a.mov.lado == lado]
+                if not del_lado:
+                    continue
+                opciones = [c.etiqueta for c in planilla.columnas if c.lado == lado]
+                df = pd.DataFrame([{
+                    "i": asigs.index(a), "Mes": ga.MESES[periodos[a.mov.periodo_idx].hasta.month - 1],
+                    "Fecha": a.mov.fecha, "Descripción": a.mov.descripcion, "Importe": a.mov.importe,
+                    "Columna": a.col.etiqueta, "Motivo": a.motivo or a.origen,
+                } for a in del_lado])
+                st.markdown(f"**{titulo}** ({len(del_lado)})")
+                ed = st.data_editor(
+                    df, hide_index=True, use_container_width=True, key=f"cm_ed_{lado}_{ss['cm_ver']}",
+                    disabled=["i", "Mes", "Fecha", "Descripción", "Importe", "Motivo"],
+                    column_order=["Mes", "Fecha", "Descripción", "Importe", "Columna", "Motivo"],
+                    column_config={"i": None,
+                                   "Mes": st.column_config.TextColumn(width="small"),
+                                   "Fecha": st.column_config.TextColumn(width="small"),
+                                   "Descripción": st.column_config.TextColumn(width="large"),
+                                   "Importe": st.column_config.NumberColumn(format="%.2f", width="small"),
+                                   "Columna": st.column_config.SelectboxColumn(options=opciones, width="medium"),
+                                   "Motivo": st.column_config.TextColumn(width="medium")})
+                ediciones.append(ed)
             confirmar = st.form_submit_button("Confirmar y recordar")
         if confirmar:
-            errores = 0
-            for _, r in ed.iterrows():
-                a = asigs[int(r["i"])]
-                col = planilla.col(r["Columna"])
-                if not col or col.lado != a.mov.lado:
-                    errores += 1
-                    continue
-                if a.dudoso or col.etiqueta != a.col.etiqueta:
-                    cm.recordar(memoria, a.mov, col.etiqueta)
+            for ed in ediciones:
+                for _, r in ed.iterrows():
+                    a = asigs[int(r["i"])]
+                    col = planilla.col(r["Columna"])
+                    if not col or col.lado != a.mov.lado:
+                        continue
+                    if a.dudoso or col.etiqueta != a.col.etiqueta:
+                        cm.recordar(memoria, a.mov, col.etiqueta)
             cm.guardar_memoria(planilla, memoria)
             ss["cm_ver"] += 1
-            if errores:
-                st.warning(f"{errores} asignación(es) ignorada(s): un crédito sólo puede ir a una columna de crédito "
-                           "y un débito a una de débito.")
             st.rerun()
     else:
         st.success("Todos los movimientos tienen columna asignada.")

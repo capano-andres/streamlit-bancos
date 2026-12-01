@@ -325,8 +325,8 @@ def aprender_de_meses(planilla, periodos_previos, movs_previos):
 SINONIMOS = {
     "C_EFECT": [("DEPOSITO", "EFECT"), ("DEPOSITO EFECTIVO", None), ("EFECTIVO", None), ("DEPOSITO", None)],
     "C_CHEQUES": [("DEPOSITO", "CHEQUE"), ("CHEQUES", None)],
-    "C_COELSA": [("COELSA", None), ("TRANSFERENCIAS RECIBIDAS", None), ("TRANSFERENCIA", None)],
-    "C_TERCEROS": [("TRANSFERENCIAS RECIBIDAS", "TERCEROS"), ("TRANSFERENCIA", None)],
+    "C_COELSA": [("COELSA", None), ("TRANSFERENCIAS RECIBIDAS", None), ("RECIBID", None)],
+    "C_TERCEROS": [("TRANSFERENCIAS RECIBIDAS", "TERCEROS"), ("RECIBID", None), ("TERCEROS", None)],
     "C_PROPIA": [("ENTRE CUENTAS", None), ("PROPIA", None)],
     "C_RESCATE": [("RESCATE", None)],
     "C_PROMO": [("REINTEGRO", None), ("PROMOCION", None)],
@@ -335,6 +335,7 @@ SINONIMOS = {
     "C_DEV_COM": [("DEVOLUCION", "COMISION"), ("DEVOLUCION", None)],
     "C_DEV_INT": [("DEVOLUCION", "INT"), ("DEVOLUCION", None)],
     "C_TARJ": [("TARJETA", None), ("LIQUIDACION", None)],
+    "C_OTROS": [("RECIBIDAS", "OTROS"), ("OTROS CREDITOS", None), ("OTROS", None)],
     "C_CH_RECH": [("RECHAZ", None)],
     "D_LEY_DEB": [("25413", "DEB")],
     "D_LEY_CRED": [("25413", "CRED")],
@@ -348,26 +349,43 @@ SINONIMOS = {
     "D_SIRCREB": [("SIRCREB", None)],
     "D_AFIP": [("AFIP", None), ("ARCA", None)],
     "D_SUSC": [("SUSCRIPCION", None)],
-    "D_VISA": [("PAGO TARJETA", None), ("TARJETA", None)],
-    "D_MASTER": [("PAGO TARJETA", None), ("TARJETA", None)],
+    "D_VISA": [("VISA", None), ("PAGO TARJETA", None), ("TARJETA", None)],
+    "D_MASTER": [("MASTER", None), ("PAGO TARJETA", None), ("TARJETA", None)],
+    "D_AMEX": [("AMEX", None), ("AMERICAN", None)],
+    "D_NARANJA": [("NARANJA", None)],
+    "D_CABAL": [("CABAL", None)],
+    "D_DINERS": [("DINERS", None)],
+    "D_COMPENSACION": [("COMPENSACION", None)],
+    "D_EMBARGO": [("EMBARGO", None)],
+    "D_PRESTAMO": [("PRESTAMO", None)],
+    "D_EXTRACCION": [("EXTRACCION", None), ("RETIRO", None)],
     "D_COMPRA_DEB": [("COMPRA T. DEB", None), ("COMPRA", "DEB"), ("COMPRA T", None)],
-    "D_HABERES": [("HABERES", None), ("SUELDO", None)],
+    "D_HABERES": [("TERCEROS", "HABERES"), ("HABERES", None), ("SUELDO", None)],
     "D_PROPIA": [("CTAS. PROPIAS", None), ("CTAS PROPIAS", None), ("PROPIA", None)],
-    "D_OTROS": [("TRANSFERENCIA", None)],
-    "D_TER": [("TRANSFERENCIA", None)],
+    # Ojo: nunca "TRANSFERENCIA" solo, porque matchea primero "TRANSFERENCIA PROPIA"
+    "D_OTROS": [("TERCEROS", "OTROS"), ("OTROS", None), ("TERCEROS", None)],
+    "D_TER": [("TERCEROS", "OTROS"), ("TERCEROS", None), ("OTROS", None)],
     "D_CH_PAG": [("CHEQUES PAGADOS", None), ("CHEQUES", None)],
     "D_CH_RECH": [("RECHAZ", None)],
     "D_CONTRACARGO": [("CONTRACARGO", None)],
     "D_PAYWAY": [("PAYWAY", None)],
 }
-POR_DEFECTO = {"C": ["OTROS CREDITOS", "OTROS"], "D": ["TRANSFERENCIA", "OTROS"]}
+POR_DEFECTO = {"C": ["OTROS CREDITOS", "OTROS"], "D": ["TERCEROS / OTROS", "OTROS", "TERCEROS"]}
 PALABRAS_GENERICAS = {"TRANSF", "TRANSFERENCIA", "TRANSFERENCIAS", "PAGO", "PAGOS", "DEBITO", "CREDITO", "OTROS",
                       "SERVICIOS", "VARIOS", "CUENTA", "CUENTAS", "PROPIAS", "COMPRA", "IMPUESTO", "TARJETAS",
-                      "DEPOSITO", "CHEQUES", "GASTOS", "BANCARIOS", "EXTRACCION", "AUTOMATICO", "ENTRE"}
+                      "DEPOSITO", "CHEQUES", "GASTOS", "BANCARIOS", "EXTRACCION", "AUTOMATICO", "ENTRE",
+                      "TERCEROS", "RECIBIDAS", "PROPIA", "HABERES"}
 
 
 def _buscar_sinonimo(clave, lado, cols):
-    base = clave.split(":")[0]
+    base, _, detalle = clave.partition(":")
+    if base == "D_PROPIA" and detalle:
+        # Transferencia propia: la columna del banco detectado por el CBU (ej. "TRANSFERENCIA PROPIA / BBVA")
+        for h1, _h2 in SINONIMOS["D_PROPIA"]:
+            for c in cols:
+                if c.lado == lado and ga.normalizar(h1) in ga.normalizar(c.h1) and \
+                        ga.normalizar(detalle) in ga.normalizar(c.h2 or ""):
+                    return c
     for h1, h2 in SINONIMOS.get(base, []):
         for c in cols:
             if c.lado != lado:
@@ -397,19 +415,38 @@ def _buscar_por_encabezado(mov, cols):
     (GAS, TELEFONIA, SEGURO...) cuya empresa aparece en la descripción. Sólo si hay una única candidata."""
     d = " " + re.sub(r"[^A-Z0-9 ]", " ", ga.normalizar(mov.descripcion)) + " "
     candidatas = []
+    puntaje = {}
     for c in cols:
         if c.lado != mov.lado:
             continue
+        # Las columnas de transferencia propia van por banco (CBU), no por nombre: "MERCADO" de "VARIOS MERCADO
+        # LIBRE SRL" no significa que sea una transferencia propia a Mercado Pago.
+        if "PROPIA" in ga.normalizar(c.h1):
+            continue
         palabras_col = re.sub(r"[^A-Z0-9 ]", " ", c.norm).split()
-        palabras = [w for w in palabras_col if len(w) >= 5 and w not in PALABRAS_GENERICAS]
-        if palabras and any(f" {w} " in d for w in palabras):
+        # El nombre propio de la columna está en el subtítulo (ej. "TRANSFERENCIAS A TERCEROS / GUSTAVO LISANDRO
+        # SENLLE"): si se usara el encabezado completo, todas las de terceros matchearían por "TERCEROS".
+        nombre = ga.normalizar(c.h2) if c.h2 else ga.normalizar(c.h1)
+        palabras = [w for w in re.sub(r"[^A-Z0-9 ]", " ", nombre).split()
+                    if len(w) >= 5 and w not in PALABRAS_GENERICAS]
+        aciertos = sum(1 for w in palabras if f" {w} " in d)
+        # 2 palabras coincidentes (o todas si el nombre tiene una sola): evita que "GUSTAVO" del titular
+        # caiga en la columna de otro Gustavo
+        if palabras and aciertos >= min(2, len(palabras)):
             candidatas.append(c)
+            puntaje[c.letra] = aciertos
             continue
         for clave, empresas in SERVICIOS_CONOCIDOS.items():
             if clave in palabras_col and any(f" {e.strip()} " in d for e in empresas):
                 candidatas.append(c)
+                puntaje[c.letra] = 1
                 break
-    return candidatas[0] if len(candidatas) == 1 else None
+    if not candidatas:
+        return None
+    # Varias candidatas: gana la de más palabras coincidentes (si hay empate, no se elige ninguna)
+    mejor = max(puntaje[c.letra] for c in candidatas)
+    top = [c for c in candidatas if puntaje[c.letra] == mejor]
+    return top[0] if len(top) == 1 else None
 
 
 def _por_defecto(lado, cols):
@@ -469,11 +506,124 @@ def _fmt_num(v):
     return f"{v:.2f}".rstrip("0").rstrip(".")
 
 
+# ---------------------------------------------------------------------------
+# Inserción de filas en el EXTRACTO actualizando las referencias de todo el libro
+# (openpyxl.insert_rows mueve las celdas pero NO corrige fórmulas, combinadas, formato condicional, etc.)
+# ---------------------------------------------------------------------------
+
+# Referencia o rango: [Hoja!]$A$1[:$B$2]
+RE_REF = re.compile(
+    r"(?<![\w$.'!])((?:'(?:[^']|'')+'|[A-Za-z_][\w.]*)!)?"
+    r"(\$?[A-Z]{1,3}\$?\d+)(?::(\$?[A-Z]{1,3}\$?\d+))?(?![\w(])")
+RE_CELDA = re.compile(r"(\$?)([A-Z]{1,3})(\$?)(\d+)")
+
+
+def _nombre_hoja(prefijo):
+    p = prefijo[:-1]
+    return p[1:-1].replace("''", "'") if p.startswith("'") else p
+
+
+def _correr_ref(ref, desde, k):
+    m = RE_CELDA.fullmatch(ref)
+    fila = int(m.group(4))
+    return f"{m.group(1)}{m.group(2)}{m.group(3)}{fila + k if fila >= desde else fila}"
+
+
+def _correr_formula(formula, hoja_formula, hoja_destino, desde, k):
+    """Corre k filas las referencias a `hoja_destino` con fila >= desde (fuera de textos entre comillas)."""
+    partes = re.split(r'("(?:[^"]|"")*")', formula)
+    for i in range(0, len(partes), 2):
+        def rep(m):
+            hoja = _nombre_hoja(m.group(1)) if m.group(1) else hoja_formula
+            if hoja != hoja_destino:
+                return m.group(0)
+            out = (m.group(1) or "") + _correr_ref(m.group(2), desde, k)
+            if m.group(3):
+                out += ":" + _correr_ref(m.group(3), desde, k)
+            return out
+        partes[i] = RE_REF.sub(rep, partes[i])
+    return "".join(partes)
+
+
+def _correr_rango(rango, desde, k):
+    """'B5:L19 N7:U19' -> filas corridas (las que empiezan antes y terminan después se agrandan)."""
+    return " ".join(":".join(_correr_ref(x, desde, k) for x in parte.split(":")) for parte in str(rango).split())
+
+
+def insertar_filas(wb, ws, antes_de, k):
+    """Inserta k filas en `ws` antes de la fila `antes_de`, manteniendo correctas las referencias del libro."""
+    from copy import copy
+    from openpyxl.formatting.formatting import ConditionalFormattingList
+
+    # Combinadas afectadas: se descombinan y se vuelven a combinar corridas
+    afectadas = [str(r) for r in list(ws.merged_cells.ranges) if r.max_row >= antes_de]
+    for r in afectadas:
+        ws.unmerge_cells(r)
+    alturas = {r: d.height for r, d in ws.row_dimensions.items() if r >= antes_de and d.height}
+
+    ws.insert_rows(antes_de, k)
+
+    # Fórmulas de todas las hojas
+    for hoja in wb.worksheets:
+        for row in hoja.iter_rows():
+            for c in row:
+                if isinstance(c.value, str) and c.value.startswith("="):
+                    c.value = _correr_formula(c.value, hoja.title, ws.title, antes_de, k)
+    for r in afectadas:
+        ws.merge_cells(_correr_rango(r, antes_de, k))
+    # Formato y alto de las filas nuevas: copia del renglón anterior
+    for r in range(antes_de, antes_de + k):
+        for col in range(1, ws.max_column + 1):
+            src = ws.cell(antes_de - 1, col)
+            if src.has_style:
+                ws.cell(r, col)._style = copy(src._style)
+        if ws.row_dimensions[antes_de - 1].height:
+            ws.row_dimensions[r].height = ws.row_dimensions[antes_de - 1].height
+    for r in sorted(alturas, reverse=True):
+        ws.row_dimensions[r + k].height = alturas[r]
+    # Formato condicional y validaciones
+    nueva_cf = ConditionalFormattingList()
+    for cf in ws.conditional_formatting:
+        for regla in cf.rules:
+            regla.formula = [_correr_formula(f, ws.title, ws.title, antes_de, k) for f in (regla.formula or [])]
+            nueva_cf.add(_correr_rango(cf.sqref, antes_de, k), regla)
+    ws.conditional_formatting = nueva_cf
+    if ws.data_validations:
+        for dv in ws.data_validations.dataValidation:
+            dv.sqref = type(dv.sqref)(_correr_rango(dv.sqref, antes_de, k))
+    # Área de impresión y nombres definidos
+    if ws.print_area:
+        ws.print_area = [_correr_formula("=" + a, ws.title, ws.title, antes_de, k)[1:]
+                         for a in ws.print_area.split(",")]
+    nombres = list(wb.defined_names.values())
+    for hoja in wb.worksheets:
+        nombres += list(hoja.defined_names.values())
+    for nombre in nombres:
+        if nombre.attr_text:
+            nombre.attr_text = _correr_formula("=" + nombre.attr_text, "", ws.title, antes_de, k)[1:]
+
+
+def _ampliar_bloque(planilla, b, necesarias):
+    """Agrega filas al bloque `b` para que tenga `necesarias` renglones libres. Corre los bloques siguientes."""
+    k = necesarias - len(b.filas)
+    if k <= 0:
+        return 0
+    # Se inserta antes del último renglón del bloque: así los SUM de TOTALES (que terminan ahí) se agrandan solos
+    antes_de = b.fila_tot - 1 if b.fila_tot - 1 > b.fila_mes else b.fila_tot
+    insertar_filas(planilla.wb, planilla.ws, antes_de, k)
+    for otro in planilla.bloques.values():
+        if otro.fila_mes >= antes_de:
+            otro.fila_mes += k
+        if otro.fila_tot >= antes_de:
+            otro.fila_tot += k
+    return k
+
+
 def completar(planilla, periodos, asignaciones, sobrescribir=False, comentarios=True):
     """
-    Escribe los importes en los bloques de los meses. Si una columna tiene más importes que filas libres,
-    la última fila lleva una fórmula de suma con los restantes (no se insertan filas: rompería las
-    referencias de la hoja del año). Devuelve (bytes del xlsx, advertencias).
+    Escribe los importes en los bloques de los meses. Si una columna tiene más importes que renglones,
+    se insertan filas en el bloque (dejando un renglón libre antes de TOTALES) y se corren las referencias
+    de todo el libro (hoja del año, TOTALES, formato). Devuelve (bytes del xlsx, advertencias).
     """
     ws = planilla.ws
     adv = []
@@ -497,23 +647,20 @@ def completar(planilla, periodos, asignaciones, sobrescribir=False, comentarios=
                     if _importes_celda(cell.value):
                         cell.value = None
                         cell.comment = None
+        # Si algún importe no entra, se agregan filas al bloque (+1 renglón libre antes de TOTALES)
+        mayor = max(len(lista) for lista in por_col.values())
+        if mayor > len(b.filas):
+            antes = len(b.filas)
+            agregadas = _ampliar_bloque(planilla, b, mayor + 1)
+            adv.append(f"{ga.MESES[mes - 1]}: se agregaron {agregadas} fila(s) al bloque ({antes} → {len(b.filas)}) "
+                       f"para que entren los {mayor} importes de la columna más cargada.")
         filas = b.filas
         for letra, lista in por_col.items():
             col = next(c for c in planilla.columnas if c.letra == letra)
-            libres = len(filas)
-            directos = lista if len(lista) <= libres else lista[:libres - 1]
-            resto = [] if len(lista) <= libres else lista[libres - 1:]
-            for i, a in enumerate(directos):
+            for i, a in enumerate(lista):
                 cell = ws.cell(filas[i], col.idx, round(a.mov.importe, 2))
                 if comentarios:
                     cell.comment = Comment(f"{a.mov.fecha} - {a.mov.descripcion}"[:500], "App bancos")
-            if resto:
-                cell = ws.cell(filas[libres - 1], col.idx, "=" + "+".join(_fmt_num(a.mov.importe) for a in resto))
-                if comentarios:
-                    texto = "\n".join(f"{a.mov.fecha} - {a.mov.importe:,.2f} - {a.mov.descripcion[:60]}" for a in resto)
-                    cell.comment = Comment(texto[:2000], "App bancos")
-                adv.append(f"{ga.MESES[mes - 1]} / {col.etiqueta}: {len(lista)} importes en {libres} filas; "
-                           f"los últimos {len(resto)} quedaron sumados en una fórmula en la última fila.")
     planilla.wb.calculation.fullCalcOnLoad = True
     out = io.BytesIO()
     planilla.wb.save(out)
