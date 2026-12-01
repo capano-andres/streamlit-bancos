@@ -15,6 +15,15 @@ COLS_IDENT = ["CUIT", "Nombre", "Columna", "Tipo"]
 
 
 @st.cache_data(show_spinner=False)
+def _clientes_estudio():
+    """Lista privada de clientes del estudio: Secrets de Streamlit (.streamlit/secrets.toml en la PC).
+    Sin caché de Streamlit: leer st.secrets dentro de st.cache_data bloquea la app (y parsear es instantáneo)."""
+    try:
+        return ga.parsear_clientes_estudio(st.secrets.get("clientes_estudio", ""))
+    except Exception:  # sin archivo de secrets
+        return {}
+
+
 def _leer(nombre, contenido, banco):
     """[Periodo] (uno por cuenta del Excel mensual), error."""
     try:
@@ -353,7 +362,17 @@ def render(banco="GALICIA"):
         "desplegados en la hoja TERCEROS)", min_value=0, step=100000, key="an_umbral")
     umbral = umbral_txt or None
 
-    movs, cols = ga.clasificar(periodos, identificados, ss["an_asign"], cuit_titular, umbral=umbral)
+    clientes_estudio = _clientes_estudio()
+    movs, cols = ga.clasificar(periodos, identificados, ss["an_asign"], cuit_titular, umbral=umbral,
+                               clientes_estudio=clientes_estudio)
+    if clientes_estudio:
+        con_cliente = [m for m in movs if m.origen == "estudio"]
+        nombres_cli = sorted({m.columna.split(":", 1)[1] for m in con_cliente})
+        st.caption(f"Clientes del estudio: {len(clientes_estudio)} en la lista · {len(con_cliente)} movimiento(s) con "
+                   f"{len(nombres_cli)} cliente(s)" + (": " + ", ".join(nombres_cli) if nombres_cli else "") +
+                   " (columna propia para cada uno).")
+    else:
+        st.caption("Lista de clientes del estudio no configurada (Secrets de Streamlit → 'clientes_estudio').")
     col_por_clave = {c.clave: c for c in cols}
 
     with st.expander("Contrapartes detectadas en transferencias", expanded=False):

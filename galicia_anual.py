@@ -8,6 +8,7 @@ respetando el formato de la planilla manual del estudio.
 
 Este módulo no depende de Streamlit (la UI está en galicia_anual_app.py).
 """
+import functools
 import io
 import json
 import re
@@ -838,7 +839,81 @@ def _columna_identificado(ident):
     return col or "IDENTIFICADO"
 
 
-def clasificar(periodos, identificados=None, asignaciones=None, cuit_titular="", umbral=UMBRAL_TERCEROS):
+# ---------------------------------------------------------------------------
+# Clientes del estudio (lista privada: .streamlit/secrets.toml / Secrets de Streamlit Cloud)
+# ---------------------------------------------------------------------------
+
+SUFIJOS_SOCIETARIOS = {"SA", "S", "A", "SRL", "SAS", "SH", "SOCIEDAD", "ANONIMA", "ANONIM", "Y", "DE", "LA", "EL", "LOS",
+                       "CIA", "EX"}
+
+
+def parsear_clientes_estudio(texto):
+    """Texto 'Nombre;CUIT' (o separado por tabulación), una línea por cliente -> {cuit (11 dígitos): nombre}."""
+    out = {}
+    for linea in str(texto or "").splitlines():
+        partes = re.split(r"[;\t]", linea.strip())
+        if len(partes) < 2:
+            continue
+        nombre, cuit = partes[0].strip(), re.sub(r"\D", "", partes[-1])
+        if len(cuit) == 11 and nombre and normalizar(nombre) != "CLIENTE":
+            out[cuit] = normalizar(nombre)
+    return out
+
+
+@functools.lru_cache(maxsize=4096)
+def _palabras_nombre(nombre):
+    """Palabras significativas de un nombre (sin puntuación, sufijos societarios ni partículas)."""
+    limpio = re.sub(r"[^A-Z0-9 ]", " ", normalizar(nombre))
+    return tuple(w for w in limpio.split() if len(w) >= 2 and w not in SUFIJOS_SOCIETARIOS)
+
+
+def _coincide_todo(nombre_cliente, nombre_mov):
+    """Todas las palabras del cliente aparecen en el nombre del movimiento (admite truncados del banco)."""
+    pc, pm = _palabras_nombre(nombre_cliente), _palabras_nombre(nombre_mov)
+    if len(pc) < 2 or not pm:
+        return False
+    return all(any(w == t or (len(w) >= 4 and t.startswith(w)) for w in pm) for t in pc)
+
+
+def _aplicar_clientes_estudio(movimientos, periodos, clientes, cuit_titular):
+    """
+    Transferencias con clientes del estudio -> columna propia por cliente ("recibido de" en créditos,
+    "transferido a" en débitos). Por CUIT es seguro; por nombre (descripción sin CUIT) queda para revisar.
+    El titular del anual no se toma como cliente (sus transferencias siguen siendo propias).
+    """
+    if not clientes:
+        return
+    titulares = {normalizar(p.titular) for p in periodos if p.titular}
+    nombres = [(c, n) for c, n in clientes.items() if c != cuit_titular]
+    for m in movimientos:
+        if not _es_transferencia(m) or m.sugerida == "C_PROPIA" or m.sugerida.startswith("D_PROPIA:"):
+            continue
+        cp = m.contraparte
+        cuit = cp.cuit if cp and cp.cuit in clientes else next(
+            (c for c in RE_CUIT.findall(normalizar(m.descripcion)) if c in clientes), "")
+        por_nombre = False
+        if cuit:
+            if cuit == cuit_titular:
+                continue
+            nombre = clientes[cuit]
+        elif cp and cp.nombre and not cp.cuit:
+            nombre = next((n for _, n in nombres if _coincide_todo(n, cp.nombre)), "")
+            if not nombre or any(_coincide_todo(n, t) or _coincide_todo(t, n) for t in titulares for n in [nombre]):
+                continue
+            por_nombre = True
+        else:
+            continue
+        col = re.sub(r"\s+", " ", nombre).strip()
+        m.sugerida = m.columna = ("C_ID:" if m.lado == "C" else "D_TER:") + col
+        m.origen = "estudio"
+        if por_nombre:
+            m.dudoso, m.motivo = True, f"Coincide por nombre con el cliente del estudio {col} (sin CUIT): confirmá"
+        else:
+            m.dudoso, m.motivo = False, ""
+
+
+def clasificar(periodos, identificados=None, asignaciones=None, cuit_titular="", umbral=UMBRAL_TERCEROS,
+               clientes_estudio=None):
     """
     Clasifica todos los movimientos.
     identificados: lista de dicts {CUIT, Nombre, Columna, Tipo}
@@ -876,6 +951,9 @@ def clasificar(periodos, identificados=None, asignaciones=None, cuit_titular="",
             else:
                 m.sugerida = "D_OTROS"
         m.columna = m.sugerida
+
+    # Clientes del estudio: columna propia por cliente (las identificadas por el usuario los pisan)
+    _aplicar_clientes_estudio(movimientos, periodos, clientes_estudio or {}, re.sub(r"\D", "", cuit_titular or ""))
 
     # Contrapartes identificadas por el usuario (pisan reglas automáticas)
     for m in movimientos:

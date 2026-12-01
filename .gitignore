@@ -27,3 +27,7 @@ __pycache__/
 !requirements.txt
 # Memoria de clasificación por cliente (datos de clientes)
 memoria_clientes/
+
+# Datos privados del estudio (lista de clientes) - NUNCA subir
+.streamlit/secrets.toml
+clientes_estudio*

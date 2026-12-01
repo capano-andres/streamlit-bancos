@@ -106,3 +106,22 @@ subiendo los Excel mensuales de meses ya cargados, la app aprende el criterio co
 Si una columna tiene más importes que filas libres en el bloque, los últimos se cargan como fórmula de suma en la
 última fila (no se insertan filas para no romper las fórmulas de la hoja del año). Lógica en `completar_mes.py`,
 interfaz en `completar_mes_app.py`.
+
+## Clientes del estudio (lista privada)
+
+En el resumen anual, las transferencias recibidas de / enviadas a clientes del estudio van a una columna propia por
+cliente (por CUIT; si la descripción no trae CUIT, por nombre completo y queda para revisar). El titular del anual
+no se toma como cliente (sus transferencias siguen siendo propias).
+
+La lista **no está en el repositorio** (es público). Se configura como secreto de Streamlit:
+
+- **En la PC:** archivo `.streamlit/secrets.toml` (excluido de git) con:
+  ```toml
+  clientes_estudio = '''
+  NOMBRE DEL CLIENTE;20-12345678-9
+  OTRO CLIENTE S.A.;30-12345678-9
+  '''
+  ```
+- **En Streamlit Cloud:** en la app, *Settings → Secrets*, pegar el mismo contenido y guardar.
+
+Si no hay lista configurada, la app funciona igual (sin esas columnas).
