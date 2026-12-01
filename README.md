@@ -58,7 +58,8 @@ subí juntos los Excel mensuales que genera el modo mensual de ese banco. La app
 2. Clasifica cada movimiento en las columnas de la planilla contable (DATOS CUENTAS / MOVIMIENTOS / resumen).
 3. Permite, antes de generar, identificar CUITs o razones sociales (socios, empresas, cuentas propias) y
    reasignar movimientos a revisar a otra columna o a una columna nueva.
-4. La configuración (identificados + asignaciones + datos de la cuenta) se puede guardar en `.json` y reutilizar.
+4. El anual generado guarda la configuración (identificados + asignaciones + datos de la cuenta): para seguir con
+   el cliente se sube en "Anual generado por la app".
 
 Hojas de detalle: las transferencias de/a terceros van a una sola columna por lado y se despliegan (una fila por
 contraparte y una columna por mes) en la hoja **TERCEROS**; las liquidaciones de tarjetas (Credicoop/Prisma) se

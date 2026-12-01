@@ -1,5 +1,4 @@
 """Interfaz Streamlit del resumen anual / multi-período (Galicia, Credicoop)."""
-import json
 import re
 from datetime import date
 
@@ -100,7 +99,7 @@ def _control_cliente(clave):
     """
     Si cambió el cliente (titular de los Excel subidos), limpia lo cargado para el anterior: contrapartes
     identificadas, asignaciones manuales y datos de la cuenta. Una configuración recién restaurada
-    (anual de la app o .json) se adopta para el cliente actual. Devuelve True si se limpió algo.
+    (anual generado por la app) se adopta para el cliente actual. Devuelve True si se limpió algo.
     """
     ss = st.session_state
     if ss.pop("an_cliente_adoptar", False):
@@ -129,7 +128,6 @@ def _estado_inicial():
     ss.setdefault("an_ident_ver", 0)
     ss.setdefault("an_asign", {})
     ss.setdefault("an_titular_cargado", None)
-    ss.setdefault("an_cfg_cargada", None)
     ss.setdefault("an_dud_ver", 0)
 
 
@@ -190,24 +188,6 @@ def render(banco="GALICIA"):
         if ss.get("an_anual_cargado") != (anual.name, anual.size):
             _restaurar_config(datos_anual)
             ss["an_anual_cargado"] = (anual.name, anual.size)
-
-    with st.expander("Configuración guardada (CUITs identificados y asignaciones)"):
-        cfg = st.file_uploader("Cargar configuración (.json)", type=["json"], key="an_cfg")
-        if cfg is not None and ss["an_cfg_cargada"] != (cfg.name, cfg.size):
-            try:
-                data = json.loads(cfg.getvalue().decode("utf-8"))
-                ss["an_ident_base"] = pd.DataFrame(data.get("identificados", []), columns=COLS_IDENT)
-                ss["an_ident_ver"] += 1
-                ss.pop("an_ident_df", None)
-                ss["an_asign"] = dict(data.get("asignaciones", {}))
-                ss["an_dud_ver"] += 1
-                for k, v in (data.get("datos_cuenta") or {}).items():
-                    ss[f"an_dc_{k}"] = v
-                ss["an_cfg_cargada"] = (cfg.name, cfg.size)
-                ss["an_cliente_adoptar"] = True
-                st.success("Configuración cargada.")
-            except Exception as e:
-                st.error(f"No se pudo leer la configuración: {e}")
 
     if not archivos and not previos:
         st.info("Subí uno o más Excel mensuales para empezar.")
@@ -508,21 +488,10 @@ def render(banco="GALICIA"):
     contenido = ga.generar_excel_anual(periodos, movs, cols, datos_cuenta, config=config)
     sufijo_cuenta = f" {re.sub(r'[^A-Za-z0-9 $._-]', '-', cuenta)}" if cuenta else ""
     nombre = f"{nombre_banco}{sufijo_cuenta} Resumen {periodos[0].hasta:%m-%Y} a {periodos[-1].hasta:%m-%Y}.xlsx"
-    c1, c2 = st.columns(2)
-    with c1:
-        st.download_button("Descargar Excel anual", data=contenido, file_name=nombre, type="primary",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    with c2:
-        cfg_out = {
-            "identificados": identificados,
-            "asignaciones": ss["an_asign"],
-            "datos_cuenta": {"sociedad": sociedad, "cuit": cuit, "nro_cuenta": nro_cuenta, "cbu": cbu,
-                             "tipo_cuenta": tipo_txt, "moneda": moneda, "ejercicio_nro": ejercicio,
-                             "subtitulo": subtitulo},
-        }
-        st.download_button("Guardar configuración (.json)", data=json.dumps(cfg_out, ensure_ascii=False, indent=2),
-                           file_name=f"config resumen {ga.normalizar(sociedad) or banco.lower()}.json",
-                           mime="application/json")
+    st.download_button("Descargar Excel anual", data=contenido, file_name=nombre, type="primary",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    st.caption("El anual guarda los identificados, las asignaciones y los datos de la cuenta: para seguir con este "
+               "cliente, subilo en 'Anual generado por la app'.")
 
 
 def _cuit_guiones(c):
