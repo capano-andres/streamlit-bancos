@@ -195,6 +195,8 @@ COL_HABERES = Columna("D_HABERES", "D", "TRANSFERENCIAS A TERCEROS", "HABERES")
 COL_OTROS = Columna("D_OTROS", "D", "TRANSFERENCIAS A TERCEROS", "OTROS")
 COLS_DEBITO_FINAL = [
     Columna("D_CH_PAG", "D", "CHEQUES PAGADOS", None, opcional=True),
+    Columna("D_ECHEQ", "D", "ECHEQ PAGADOS", None, opcional=True),
+    Columna("D_SERVICIOS", "D", "PAGO DE SERVICIOS", None, opcional=True),
     Columna("D_CH_RECH", "D", "CHEQUES RECHAZADOS", None),
     Columna("D_CONTRACARGO", "D", "CONTRACARGOS TARJETAS", None, opcional=True),
     Columna("D_PAYWAY", "D", "SERVICIOS PAYWAY", None, opcional=True),
@@ -241,8 +243,10 @@ def normalizar(texto):
 
 
 def concepto_de(descripcion):
-    """Descripción normalizada sin palabras con dígitos (agrupa conceptos iguales)."""
-    palabras = [w for w in normalizar(descripcion).split(" ") if not re.search(r"\d", w)]
+    """Descripción normalizada sin palabras con dígitos (agrupa conceptos iguales). También descarta el código de
+    operación en letras que algunos bancos agregan ("NAVE PAGO CON TARJETA Operación JRJ")."""
+    d = re.sub(r"(OPERA\w*:?)\s+[A-Z]{2,5}\b", r"\1", normalizar(descripcion))
+    palabras = [w for w in d.split(" ") if not re.search(r"\d", w)]
     return " ".join(palabras).strip()
 
 
@@ -260,6 +264,8 @@ PREFIJOS_TRANSFERENCIA = [
     "CREDITO TRANSFERENCIA COELSA",
     "CREDITO TRANSFERENCIA",
     "TRANSFERENCIAS CASH PROVEEDORES",
+    "TRF INMED PROVEED",
+    "TRF INMED",
     "TRANSFERENCIA CASH PROVEEDORES",
     "SERVICIO PAGO A PROVEEDORES",
     "SNP PAGO A PROVEEDORES",
@@ -740,8 +746,8 @@ REGLAS_CREDITO = [
     (RE_MONEDA_EXT, "C_EXTRA:VENTA MONEDA EXTRANJERA"),
     (r"COMPENSACION ENTRE CUENTAS", "C_EXTRA:COMPENSACION ENTRE CUENTAS"),
     # Acreditación de ventas con tarjeta (NAVE, Payway, Prisma, Getnet, etc.)
-    (r"VENTAS? CON TARJETA|LIQUIDACION (DE )?(VENTAS? |TARJETAS?)|ACREDITACION (DE )?VENTAS?|PAGO A COMERCIOS",
-     "C_TARJ"),
+    (r"VENTAS? CON TARJETA|PAGO CON TARJETA|LIQUIDACION (DE )?(VENTAS? |TARJETAS?)|ACREDITACION (DE )?VENTAS?|"
+     r"PAGO A COMERCIOS", "C_TARJ"),
     (r"INTERESES COMPENSATORIOS", "C_DEV_INT"),
     (r"DEV.*LEY ?25413|DEV\.? ?IMP", "C_DEV_LEY"),
     (r"DEV\.? ?COM|DEVOLUCION (DE )?COMISION", "C_DEV_COM"),
@@ -765,7 +771,7 @@ REGLAS_DEBITO = [
     (RE_MONEDA_EXT, "D_EXTRA:COMPRA MONEDA EXTRANJERA"),
     (r"IMP\.? ?DEB|DEB\.? ?LEY ?25413", "D_LEY_DEB"),
     (r"IMP\.? ?CRE|CRED\.? ?LEY ?25413", "D_LEY_CRED"),
-    (r"SIRCREB", "D_SIRCREB"),
+    (r"SIRCREB|ING\.? ?BRUTOS S/ ?CRED|IIBB S/ ?CRED", "D_SIRCREB"),  # recaudación IIBB sobre créditos
     (r"PERC.*(IIBB|ING\.? ?BRUTOS)|(IIBB|ING\.? ?BRUTOS).*PERC", "D_PERC_IIBB"),
     (r"PERC.*IVA|IVA.*PERC|RG ?2408", "D_PERC_IVA"),
     (r"^IVA\b", "IVA"),  # se resuelve 21% / 10,5% según la comisión previa
@@ -781,6 +787,11 @@ REGLAS_DEBITO = [
     (r"PAGO (DE )?(TARJETA |SERVICIOS )?VISA", "D_VISA"),
     (r"PAGO (DE )?(TARJETA |SERVICIOS )?MASTER", "D_MASTER"),
     (r"COMPENSACION ENTRE CUENTAS", "D_COMPENSACION"),
+    (r"^E-?CHEQ", "D_ECHEQ"),
+    (r"^CHEQUE\b|^CH\.? ?(PAGADO|COMPENSADO)|CHEQUE (PAGADO|COMPENSADO|DEBITADO)", "D_CH_PAG"),
+    (r"HABERES", "D_HABERES"),
+    (r"^PAGO (DE )?SERVICIOS?\b", "D_SERVICIOS"),  # después de las tarjetas: "PAGO DE SERVICIOS VISA" es Visa
+    (r"^TRF INMED|^TRANSF(ERENCIA)? INMEDIATA", "TERCEROS"),
     (r"CUOTA (DE )?PRESTAMO|PRESTAMO.*CUOTA|PAGO (DE )?PRESTAMO|DEBITO PRESTAMO", "D_PRESTAMO"),
     (r"EXTRACCION|EXTRAC\.|RETIRO (DE )?EFECTIVO|EXTR\.? ?ATM", "D_EXTRACCION"),
     (r"^DEB\.? ?AUTOM", "DEB_AUT"),  # débito automático: una columna por entidad

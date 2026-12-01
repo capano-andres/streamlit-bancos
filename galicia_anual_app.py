@@ -24,8 +24,10 @@ def _clientes_estudio():
         return {}
 
 
+@st.cache_data(show_spinner=False)
 def _leer(nombre, contenido, banco):
-    """[Periodo] (uno por cuenta del Excel mensual), error."""
+    """[Periodo] (uno por cuenta del Excel mensual), error. Con caché: abrir los Excel es lo más lento y no
+    debe repetirse en cada clic (sin caché, 'Aplicar asignaciones' tardaba minutos con clientes grandes)."""
     try:
         return ga.leer_excel_mensual_cuentas(nombre, contenido, banco), None
     except ValueError as e:
@@ -491,6 +493,7 @@ def render(banco="GALICIA"):
                 ediciones.append((ed, clave_por_nombre, masivo, masivo_nueva))
             aplicar = st.form_submit_button("Aplicar asignaciones")
         if aplicar:
+            antes = dict(ss["an_asign"])
             for ed, clave_por_nombre, masivo, masivo_nueva in ediciones:
                 for _, r in ed.iterrows():
                     nueva = str(r["Nueva columna"] or "").strip()
@@ -509,8 +512,11 @@ def render(banco="GALICIA"):
                     # Agrupado: la fila ya es el concepto. Detalle: concepto si 'Iguales', si no sólo ese movimiento
                     clave = r["ID"] if not detalle or not r["Aplicar a iguales"] else r["Concepto"]
                     ss["an_asign"][clave] = destino
-            ss["an_dud_ver"] += 1
-            st.rerun()
+            # Recargar sólo si cambió algo: evita un bucle de recargas (cada una reclasifica todo)
+            if ss["an_asign"] != antes:
+                ss["an_dud_ver"] += 1
+                st.rerun()
+            st.info("No había cambios para aplicar: elegí una columna (fila o marcadas) o escribí una nueva.")
         if ss["an_asign"] and st.button("Borrar todas las asignaciones manuales"):
             ss["an_asign"] = {}
             ss["an_dud_ver"] += 1
