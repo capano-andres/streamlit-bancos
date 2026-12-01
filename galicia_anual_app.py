@@ -1,5 +1,6 @@
 """Interfaz Streamlit del resumen anual / multi-período (Galicia, Credicoop)."""
 import re
+from collections import OrderedDict
 from datetime import date
 
 import pandas as pd
@@ -387,10 +388,15 @@ def render(banco="GALICIA"):
             # Sin el prefijo "C · " / "D · ": cada tabla ya es de un solo lado
             return c.etiqueta.split(" · ", 1)[-1]
 
-        st.caption("Elegí una columna existente o escribí el nombre de una columna nueva. "
-                   "'Iguales' asigna todos los movimientos con la misma descripción (sin números). "
-                   "Tip: para desplazarte a los costados usá Shift + rueda del mouse.")
-        ediciones = []  # (lado, DataFrame editado, {etiqueta: clave})
+        detalle = st.checkbox("Ver de a un movimiento (por defecto se agrupan por descripción)", key="an_ver_detalle")
+        if detalle:
+            st.caption("Elegí una columna existente o escribí el nombre de una columna nueva. 'Iguales' asigna todos "
+                       "los movimientos con la misma descripción (sin números). Tip: Shift + rueda del mouse para "
+                       "desplazarte a los costados.")
+        else:
+            st.caption("Cada fila agrupa los movimientos con la misma descripción (sin números): elegí la columna o "
+                       "escribí una nueva y se asigna a todos. Tip: Shift + rueda del mouse para desplazarte.")
+        ediciones = []  # (DataFrame editado, {etiqueta: clave})
         with st.form("an_form_dudosos"):
             for lado, titulo in (("C", "Créditos"), ("D", "Débitos")):
                 movs_lado = [m for m in lista if m.lado == lado]
@@ -399,49 +405,92 @@ def render(banco="GALICIA"):
                 cols_lado = [c for c in cols if c.lado == lado]
                 clave_por_nombre = {nombre_corto(c): c.clave for c in cols_lado}
                 opciones = [SIN_CAMBIO] + list(clave_por_nombre)
-                df_d = pd.DataFrame([{
-                    "ID": m.id, "Período": periodos[m.periodo_idx].etiqueta, "Fecha": m.fecha,
-                    "Descripción": m.descripcion, "Importe": m.importe,
-                    "Columna actual": etiqueta(m.columna).split(" · ", 1)[-1], "Motivo": m.motivo,
-                    "Asignar a": SIN_CAMBIO, "Nueva columna": "", "Aplicar a iguales": True,
-                } for m in movs_lado])
-                st.markdown(f"**{titulo}** ({len(movs_lado)})")
+                comunes = {
+                    "Sel": st.column_config.CheckboxColumn("✓", width="small",
+                                                           help="Marcá varias y asignalas juntas con los campos de abajo"),
+                    "ID": None,
+                    "Descripción": st.column_config.TextColumn(width="large"),
+                    "Asignar a": st.column_config.SelectboxColumn(options=opciones, width="medium"),
+                    "Nueva columna": st.column_config.TextColumn(width="small"),
+                    "Columna actual": st.column_config.TextColumn(width="medium"),
+                    "Motivo": st.column_config.TextColumn(width="medium"),
+                }
+                if detalle:
+                    df_d = pd.DataFrame([{
+                        "Sel": False, "ID": f"id:{m.id}", "Concepto": f"concepto:{m.lado}:{m.concepto}",
+                        "Período": periodos[m.periodo_idx].etiqueta, "Fecha": m.fecha,
+                        "Descripción": m.descripcion, "Importe": m.importe,
+                        "Columna actual": etiqueta(m.columna).split(" · ", 1)[-1], "Motivo": m.motivo,
+                        "Asignar a": SIN_CAMBIO, "Nueva columna": "", "Aplicar a iguales": True,
+                    } for m in movs_lado])
+                    orden = ["Sel", "Período", "Fecha", "Descripción", "Importe", "Asignar a", "Nueva columna",
+                             "Aplicar a iguales", "Columna actual", "Motivo"]
+                    config = {**comunes, "Concepto": None,
+                              "Período": st.column_config.TextColumn(width="small"),
+                              "Fecha": st.column_config.TextColumn(width="small"),
+                              "Importe": st.column_config.NumberColumn(format="%.2f", width="small"),
+                              "Aplicar a iguales": st.column_config.CheckboxColumn(
+                                  "Iguales", width="small", help="Aplicar a todos los de igual descripción")}
+                    st.markdown(f"**{titulo}** ({len(movs_lado)})")
+                else:
+                    grupos = OrderedDict()
+                    for m in movs_lado:
+                        grupos.setdefault(m.concepto, []).append(m)
+                    filas_g = []
+                    for concepto, ms in grupos.items():
+                        actuales = {etiqueta(m.columna).split(" · ", 1)[-1] for m in ms}
+                        meses = list(dict.fromkeys(periodos[m.periodo_idx].etiqueta for m in ms))
+                        filas_g.append({
+                            "Sel": False, "ID": f"concepto:{lado}:{concepto}", "Descripción": ms[0].descripcion,
+                            "Cantidad": len(ms), "Total": round(sum(m.importe for m in ms), 2),
+                            "Meses": ", ".join(meses) if len(meses) <= 3 else f"{len(meses)} meses",
+                            "Columna actual": actuales.pop() if len(actuales) == 1 else "(varias)",
+                            "Motivo": ms[0].motivo, "Asignar a": SIN_CAMBIO, "Nueva columna": "",
+                        })
+                    filas_g.sort(key=lambda f: -f["Total"])
+                    df_d = pd.DataFrame(filas_g)
+                    orden = ["Sel", "Descripción", "Cantidad", "Total", "Asignar a", "Nueva columna", "Columna actual",
+                             "Meses", "Motivo"]
+                    config = {**comunes,
+                              "Cantidad": st.column_config.NumberColumn(width="small"),
+                              "Total": st.column_config.NumberColumn(format="%.2f", width="small"),
+                              "Meses": st.column_config.TextColumn(width="small")}
+                    st.markdown(f"**{titulo}** ({len(movs_lado)} movimientos en {len(filas_g)} descripciones)")
                 ed = st.data_editor(
                     df_d, hide_index=True, use_container_width=True,
-                    key=f"an_dud_editor_{lado}_{ss['an_dud_ver']}",
-                    disabled=["ID", "Período", "Fecha", "Descripción", "Importe", "Columna actual", "Motivo"],
+                    key=f"an_dud_editor_{lado}_{'det' if detalle else 'grp'}_{ss['an_dud_ver']}",
+                    disabled=[c for c in df_d.columns
+                              if c not in ("Sel", "Asignar a", "Nueva columna", "Aplicar a iguales")],
                     # Primero lo que se edita, al final lo informativo: así no hace falta desplazarse
-                    column_order=["Período", "Fecha", "Descripción", "Importe", "Asignar a",
-                                  "Nueva columna", "Aplicar a iguales", "Columna actual", "Motivo"],
-                    column_config={
-                        "ID": None,
-                        "Período": st.column_config.TextColumn(width="small"),
-                        "Fecha": st.column_config.TextColumn(width="small"),
-                        "Descripción": st.column_config.TextColumn(width="large"),
-                        "Importe": st.column_config.NumberColumn(format="%.2f", width="small"),
-                        "Asignar a": st.column_config.SelectboxColumn(options=opciones, width="medium"),
-                        "Nueva columna": st.column_config.TextColumn(width="small"),
-                        "Aplicar a iguales": st.column_config.CheckboxColumn(
-                            "Iguales", width="small", help="Aplicar a todos los de igual descripción"),
-                        "Columna actual": st.column_config.TextColumn(width="medium"),
-                        "Motivo": st.column_config.TextColumn(width="medium"),
-                    })
-                ediciones.append((lado, ed, clave_por_nombre))
+                    column_order=orden, column_config=config)
+                # Asignación en bloque de las filas marcadas con ✓
+                c1, c2 = st.columns(2)
+                with c1:
+                    masivo = st.selectbox(f"Asignar las marcadas ({titulo.lower()}) a", opciones,
+                                          key=f"an_masivo_{lado}_{ss['an_dud_ver']}")
+                with c2:
+                    masivo_nueva = st.text_input("…o a una columna nueva", key=f"an_masivo_nueva_{lado}_{ss['an_dud_ver']}",
+                                                 placeholder="Nombre de la columna nueva")
+                ediciones.append((ed, clave_por_nombre, masivo, masivo_nueva))
             aplicar = st.form_submit_button("Aplicar asignaciones")
         if aplicar:
-            por_id = {m.id: m for m in movs}
-            for lado, ed, clave_por_nombre in ediciones:
+            for ed, clave_por_nombre, masivo, masivo_nueva in ediciones:
                 for _, r in ed.iterrows():
-                    m = por_id[r["ID"]]
                     nueva = str(r["Nueva columna"] or "").strip()
                     elegido = r["Asignar a"]
+                    if r["Sel"]:  # marcada: manda lo elegido abajo (si se eligió algo)
+                        if str(masivo_nueva or "").strip():
+                            nueva, elegido = str(masivo_nueva).strip(), SIN_CAMBIO
+                        elif masivo and masivo != SIN_CAMBIO:
+                            nueva, elegido = "", masivo
                     if nueva:
                         destino = "NEW:" + nueva
                     elif elegido and elegido != SIN_CAMBIO and elegido in clave_por_nombre:
                         destino = clave_por_nombre[elegido]
                     else:
                         continue
-                    clave = f"concepto:{m.lado}:{m.concepto}" if r["Aplicar a iguales"] else f"id:{m.id}"
+                    # Agrupado: la fila ya es el concepto. Detalle: concepto si 'Iguales', si no sólo ese movimiento
+                    clave = r["ID"] if not detalle or not r["Aplicar a iguales"] else r["Concepto"]
                     ss["an_asign"][clave] = destino
             ss["an_dud_ver"] += 1
             st.rerun()

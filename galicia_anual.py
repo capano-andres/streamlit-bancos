@@ -15,7 +15,7 @@ import re
 import unicodedata
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
@@ -371,13 +371,29 @@ def _a_float(v):
         return 0.0
 
 
+MESES_ABREV = {"ENE": 1, "FEB": 2, "MAR": 3, "ABR": 4, "MAY": 5, "JUN": 6, "JUL": 7, "AGO": 8, "SEP": 9, "SET": 9,
+               "OCT": 10, "NOV": 11, "DIC": 12}
+
+
 def _parse_fecha(s):
+    if isinstance(s, datetime):
+        return s.date()
+    if isinstance(s, date):
+        return s
     s = str(s).strip()
-    for fmt in ("%d/%m/%y", "%d/%m/%Y"):
+    for fmt in ("%d/%m/%y", "%d/%m/%Y", "%d-%m-%Y", "%d-%m-%y", "%Y-%m-%d"):
         try:
-            return datetime.strptime(s, fmt).date()
+            return datetime.strptime(s[:10] if fmt == "%Y-%m-%d" else s, fmt).date()
         except ValueError:
             pass
+    m = re.match(r"^(\d{1,2})[-/ ]([A-Za-z]{3})[A-Za-z]*[-/ ]?(\d{2,4})?$", s)  # 05-ENE-2024 (Galicia Más)
+    if m and normalizar(m.group(2)) in MESES_ABREV:
+        anio = int(m.group(3)) if m.group(3) else date.today().year
+        anio = anio + 2000 if anio < 100 else anio
+        try:
+            return date(anio, MESES_ABREV[normalizar(m.group(2))], int(m.group(1)))
+        except ValueError:
+            return None
     return None
 
 
@@ -464,23 +480,27 @@ def _leer_hoja_mensual(ws, nombre_archivo, banco_esperado=None):
     saldo_ini = saldo_fin = None
     titular, periodo_txt = "", ""
     fila_header = None
+    sin_movimientos = False
     for r in range(1, min(ws.max_row, 30) + 1):
         a = normalizar(ws.cell(r, 1).value)
-        d = normalizar(ws.cell(r, 4).value)
         if a == "SALDO INICIAL":
             saldo_ini = _a_float(ws.cell(r, 2).value)
         elif a == "SALDO FINAL":
             saldo_fin = _a_float(ws.cell(r, 2).value)
-        if d == "TITULAR":
-            titular = str(ws.cell(r, 5).value or "").strip()
-        elif d == "PERIODO":
-            periodo_txt = str(ws.cell(r, 5).value or "")
+        elif a.startswith("NO HUBO MOVIMIENTOS"):
+            sin_movimientos = True
+        for c in range(2, 13):  # etiqueta en cualquier columna, valor a la derecha
+            et = normalizar(ws.cell(r, c).value)
+            if et == "TITULAR" and not titular:
+                titular = str(ws.cell(r, c + 1).value or "").strip()
+            elif et == "PERIODO" and not periodo_txt:
+                periodo_txt = str(ws.cell(r, c + 1).value or "")
         if a == "FECHA" and fila_header is None:
             fila_header = r
-    if saldo_ini is None or saldo_fin is None or fila_header is None:
+    if saldo_ini is None or saldo_fin is None or (fila_header is None and not sin_movimientos):
         raise ValueError(f"{nombre_archivo}: no se encontraron SALDO INICIAL / SALDO FINAL / encabezados de movimientos")
-    lados = _columnas_lado(ws, fila_header)
-    if not lados:
+    lados = _columnas_lado(ws, fila_header) if fila_header else []
+    if fila_header and not lados:
         raise ValueError(f"{nombre_archivo}: no se encontraron las columnas Fecha / Descripción / Importe")
 
     def leer_lado(cols):
@@ -499,8 +519,8 @@ def _leer_hoja_mensual(ws, nombre_archivo, banco_esperado=None):
             movs.append((str(f).strip(), str(desc or "").strip(), round(_a_float(imp), 2)))
         return movs
 
-    creditos = leer_lado(lados[0])
-    debitos = leer_lado(lados[1])
+    creditos = leer_lado(lados[0]) if lados else []
+    debitos = leer_lado(lados[1]) if lados else []
 
     fechas = re.findall(r"\d{2}/\d{2}/\d{4}", periodo_txt)
     fechas = [datetime.strptime(x, "%d/%m/%Y").date() for x in fechas]
@@ -512,6 +532,21 @@ def _leer_hoja_mensual(ws, nombre_archivo, banco_esperado=None):
         if not fm:
             raise ValueError(f"{nombre_archivo}: no se pudo determinar el período")
         desde, hasta = min(fm), max(fm)
+
+    # Fechas a dd/mm/aaaa. Si el banco no informa el año (ej. "28-DIC" en un resumen que cierra en enero, al que
+    # el lector le pone el año del cierre), un movimiento posterior al cierre es del año anterior.
+    def normalizar_fecha(mov):
+        f = _parse_fecha(mov[0])
+        if not f:
+            return mov
+        if f > hasta + timedelta(days=7):
+            try:
+                f = f.replace(year=f.year - 1)
+            except ValueError:
+                f = f - timedelta(days=365)
+        return (f.strftime("%d/%m/%Y"),) + tuple(mov[1:])
+    creditos = [normalizar_fecha(m) for m in creditos]
+    debitos = [normalizar_fecha(m) for m in debitos]
 
     return Periodo(archivo=nombre_archivo, titular=titular, desde=desde, hasta=hasta,
                    saldo_inicial=round(saldo_ini, 2), saldo_final=round(saldo_fin, 2),
@@ -704,6 +739,9 @@ REGLAS_CREDITO = [
     (r"EMBARGO", "C_EXTRA:DEVOLUCION EMBARGO"),
     (RE_MONEDA_EXT, "C_EXTRA:VENTA MONEDA EXTRANJERA"),
     (r"COMPENSACION ENTRE CUENTAS", "C_EXTRA:COMPENSACION ENTRE CUENTAS"),
+    # Acreditación de ventas con tarjeta (NAVE, Payway, Prisma, Getnet, etc.)
+    (r"VENTAS? CON TARJETA|LIQUIDACION (DE )?(VENTAS? |TARJETAS?)|ACREDITACION (DE )?VENTAS?|PAGO A COMERCIOS",
+     "C_TARJ"),
     (r"INTERESES COMPENSATORIOS", "C_DEV_INT"),
     (r"DEV.*LEY ?25413|DEV\.? ?IMP", "C_DEV_LEY"),
     (r"DEV\.? ?COM|DEVOLUCION (DE )?COMISION", "C_DEV_COM"),

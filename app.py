@@ -141,7 +141,8 @@ st.title("Selector de Banco y Subida de PDF")
 banco_seleccionado = st.selectbox("Selecciona un banco:", bancos)
 
 # Modo anual / multi-período (bancos con resumen anual)
-BANCOS_ANUAL = {"Galicia": "GALICIA", "Credicoop": "CREDICOOP", "Credicoop (Formato 2)": "CREDICOOP"}
+BANCOS_ANUAL = {"Galicia": "GALICIA", "Galicia Más": "GALICIA", "Credicoop": "CREDICOOP",
+                "Credicoop (Formato 2)": "CREDICOOP"}
 if banco_seleccionado in BANCOS_ANUAL:
     modo = st.radio(
         "Modo",
