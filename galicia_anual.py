@@ -176,6 +176,7 @@ COLS_CREDITO_BASE = [
     Columna("C_DEV_LEY", "C", "DEVOLUCIONES", "IMP LEY 25413", 1),
     Columna("C_DEV_COM", "C", "DEVOLUCIONES", "COMISION RESUMEN ELECT.", 1),
     Columna("C_DEV_INT", "C", "DEVOLUCIONES", "INT. COMPENSATORIOS", 1),
+    Columna("C_DEV_OTRAS", "C", "DEVOLUCIONES", "OTRAS", 1, opcional=True),
 ]
 COLS_IMPUESTOS = [
     Columna("D_LEY_DEB", "D", "IMP LEY 25413", "S/DEB", 1),
@@ -197,6 +198,7 @@ COLS_DEBITO_FINAL = [
     Columna("D_CH_PAG", "D", "CHEQUES PAGADOS", None, opcional=True),
     Columna("D_ECHEQ", "D", "ECHEQ PAGADOS", None, opcional=True),
     Columna("D_SERVICIOS", "D", "PAGO DE SERVICIOS", None, opcional=True),
+    Columna("D_DEVOLUCION", "D", "DEVOLUCIONES", None, opcional=True),
     Columna("D_CH_RECH", "D", "CHEQUES RECHAZADOS", None),
     Columna("D_CONTRACARGO", "D", "CONTRACARGOS TARJETAS", None, opcional=True),
     Columna("D_PAYWAY", "D", "SERVICIOS PAYWAY", None, opcional=True),
@@ -751,6 +753,10 @@ REGLAS_CREDITO = [
     (r"INTERESES COMPENSATORIOS", "C_DEV_INT"),
     (r"DEV.*LEY ?25413|DEV\.? ?IMP", "C_DEV_LEY"),
     (r"DEV\.? ?COM|DEVOLUCION (DE )?COMISION", "C_DEV_COM"),
+    (r"DEVOLUC|^DEV\.? ", "C_DEV_OTRAS"),
+    (r"CH\.? ?RECHAZ|CHEQUE RECHAZ", "C_CH_RECH"),
+    (r"G\.? ?DE E-?CHEQ|DEPOSITO (DE )?E-?CHEQ", "C_CHEQUES"),
+    (r"^NAVE\b.*PAGO CON TRANSFERENCIA|^NAVE\b.*COBRO", "C_TARJ"),
     (r"DEP\.? ?EFVO|DEPOSITO (EN )?EFECTIVO|DEP\.? EFECTIVO", "C_EFECT"),
     (r"G\.? ?DE CHEQUE|DEPOSITO DE CHEQUE|DEP\.? CHEQUE|CHEQUE DEPOSITADO", "C_CHEQUES"),
     (r"^CREDITO TRANSFERENCIA COELSA", "C_COELSA"),
@@ -768,6 +774,7 @@ REGLAS_CREDITO = [
 
 REGLAS_DEBITO = [
     (r"EMBARGO", "D_EMBARGO"),
+    (r"DEVOLUC|^DEV\.? ", "D_DEVOLUCION"),
     (RE_MONEDA_EXT, "D_EXTRA:COMPRA MONEDA EXTRANJERA"),
     (r"IMP\.? ?DEB|DEB\.? ?LEY ?25413", "D_LEY_DEB"),
     (r"IMP\.? ?CRE|CRED\.? ?LEY ?25413", "D_LEY_CRED"),

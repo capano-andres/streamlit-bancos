@@ -357,6 +357,8 @@ SINONIMOS = {
     "D_DINERS": [("DINERS", None)],
     "D_COMPENSACION": [("COMPENSACION", None)],
     "D_EMBARGO": [("EMBARGO", None)],
+    "D_DEVOLUCION": [("DEVOLUC", None)],
+    "C_DEV_OTRAS": [("DEVOLUC", "OTRA"), ("DEVOLUC", None)],
     "D_ECHEQ": [("ECHEQ", None), ("E-CHEQ", None)],
     "D_SERVICIOS": [("SERVICIOS", None)],
     "D_PRESTAMO": [("PRESTAMO", None)],
