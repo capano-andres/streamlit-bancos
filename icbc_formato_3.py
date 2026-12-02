@@ -16,13 +16,6 @@ def clean_for_excel(text):
     text = ILLEGAL_CHARACTERS_RE.sub("", text)
     return text.strip()
 
-def parse_importe(importe_str):
-    try:
-        clean = importe_str.replace(".", "").replace(",", ".")
-        return float(clean)
-    except:
-        return 0.0
-
 def procesar_icbc_formato_3(archivo_pdf):
     """Procesa ICBC Resumen Mensual de Cuenta Corriente en Pesos.
 
@@ -59,6 +52,36 @@ def procesar_icbc_formato_3(archivo_pdf):
 
         lineas = texto_completo.splitlines()
 
+        # ── Formato numérico ─────────────────────────────────────────────────
+        # Los PDF de ICBC escaneados/OCR ("con texto") suelen confundir el
+        # punto de miles con una coma, dejando los montos como "245,241,00-"
+        # en vez de "245.241,00-" (coma para TODOS los separadores, incluido
+        # el decimal). Si en todo el documento no aparece ningún punto de
+        # miles real, asumimos ese formato "todo comas"; si no, el formato
+        # argentino estándar de siempre.
+        usa_formato_ocr_comas = not re.search(r'\d{1,3}\.\d{3}', texto_completo)
+
+        if usa_formato_ocr_comas:
+            monto_pattern = r"\d{1,3}(?:,\d{3})*,\d{2}"
+
+            def parse_importe(importe_str):
+                try:
+                    partes = importe_str.split(",")
+                    decimales = partes[-1]
+                    enteros = "".join(partes[:-1])
+                    return float(f"{enteros}.{decimales}")
+                except:
+                    return 0.0
+        else:
+            monto_pattern = r"[\d\.]+,\d{2}"
+
+            def parse_importe(importe_str):
+                try:
+                    clean = importe_str.replace(".", "").replace(",", ".")
+                    return float(clean)
+                except:
+                    return 0.0
+
         # ── Metadata ─────────────────────────────────────────────────────────
         titular_global = "Sin Especificar"
         periodo_global = "Sin Especificar"
@@ -86,9 +109,9 @@ def procesar_icbc_formato_3(archivo_pdf):
                     break
 
         # Saldo inicial: "SALDO ULTIMO EXTRACTO AL 28/02/2026 599.813.992,65"
-        regex_saldo_ini = re.compile(r"SALDO ULTIMO EXTRACTO.*?([\d\.]+,\d{2})")
+        regex_saldo_ini = re.compile(r"SALDO ULTIMO EXTRACTO.*?(" + monto_pattern + r")")
         # Saldo final: "SALDO FINAL AL 31/03/2026 138.937.027,92"
-        regex_saldo_fin = re.compile(r"SALDO FINAL AL.*?([\d\.]+,\d{2})")
+        regex_saldo_fin = re.compile(r"SALDO FINAL AL.*?(" + monto_pattern + r")")
 
         for l in lineas:
             m = regex_saldo_ini.search(l)
@@ -101,7 +124,7 @@ def procesar_icbc_formato_3(archivo_pdf):
         # ── Regex de trabajo ─────────────────────────────────────────────────
         regex_linea = re.compile(r"^(\d{2}-\d{2})\s+(.+)$")
         # Captura el número con formato miles + signo opcional al final
-        regex_importe_signo = re.compile(r"(\d{1,3}(?:\.\d{3})*,\d{2})(-?)")
+        regex_importe_signo = re.compile(r"(" + monto_pattern + r")(-?)")
         regex_cuenta = re.compile(
             r"CUENTA CORRIENTE.*?N[°oº]?\s*([\w/]+)", re.IGNORECASE
         )
