@@ -871,7 +871,9 @@ REGLAS_DEBITO = [
     (r"^TRF INMED|^TRANSF(ERENCIA)? INMEDIATA", "TERCEROS"),
     (r"CUOTA (DE )?PRESTAMO|PRESTAMO.*CUOTA|PAGO (DE )?PRESTAMO|DEBITO PRESTAMO", "D_PRESTAMO"),
     (r"EXTRACCION|EXTRAC\.|RETIRO (DE )?EFECTIVO|EXTR\.? ?ATM", "D_EXTRACCION"),
-    (r"^DEB\.? ?AUTOM", "DEB_AUT"),  # débito automático: una columna por entidad
+    (r"^DEB(ITO)?\.? ?AUTOM", "DEB_AUT"),  # débito automático: una columna por entidad
+    (r"INTERES(ES)? (POR |DE )?(SALDO )?DEUDOR|INTERES(ES)? (POR |DE )?DESCUBIERTO", "D_EXTRA:INTERESES DEUDORES"),
+    (r"IMPUESTO DE SELLOS|IMP\.? (DE )?SELLOS", "D_EXTRA:IMPUESTO DE SELLOS"),
     (r"COMPRA (CON TARJETA DE )?DEBITO|COMPRA T\.? ?DEB", "D_COMPRA_DEB"),
     (r"CTAS PROPIAS|CUENTA PROPIA|TRANSF\.? ?PROPIAS", "PROPIA"),
     (r"^TRANSFERENCIA A TERCEROS", "TERCEROS"),
@@ -923,6 +925,7 @@ REGLAS_BANCO = {
     "CREDICOOP": {
         "C": [
             (r"PAGO A COMERCIOS PRISMA|TARJETA NARANJA", "C_TARJ"),
+            (r"DEPOSITO POR CAJA|DEPOSITO EN EFECTIVO", "C_EFECT"),
             (r"CHEQUE RECHAZADO", "C_CH_RECH"),
             (r"\(DEBIN\)|PAGO CT PEI|DISTINTO TITULAR|E/CUENTAS DE DISTINTO", "C_TERCEROS"),
             (r"MISMO TITULAR|E/CUENTAS DEL MISMO", "C_PROPIA"),
@@ -1243,6 +1246,14 @@ def _clasificar_auto(mov, cuit_titular, ultima_comision, banco="", titular=""):
         if not re.search(patron, d):
             continue
         if clave == "IVA":
+            # La alícuota escrita en la descripción manda ("I.V.A. - Debito Fiscal 10,5%")
+            if re.search(r"10[,.]5", d):
+                mov.sugerida = "D_IVA105"
+                # la comisión anterior pasa a GRAV 10,5% sólo si el IVA es justo el 10,5% de ella
+                if (ultima_comision and ultima_comision.sugerida == "D_GRAV21" and ultima_comision.importe
+                        and abs(mov.importe / ultima_comision.importe - 0.105) <= 0.005):
+                    ultima_comision.sugerida = "D_GRAV105"
+                return
             if ultima_comision and ultima_comision.importe:
                 ratio = mov.importe / ultima_comision.importe
                 if abs(ratio - 0.21) <= 0.005:
@@ -1260,7 +1271,7 @@ def _clasificar_auto(mov, cuit_titular, ultima_comision, banco="", titular=""):
             mov.sugerida = "D_GRAV21"
             return
         if clave == "DEB_AUT":
-            resto = re.sub(r"^DEB\.? ?AUTOM\.?\s*(DE\s+SERV\.?)?\s*", "", d)
+            resto = re.sub(r"^DEB(ITO)?\.? ?AUTOM(ATICO)?\.?\s*(DIRECTO\s+)?(DE\s+SERV\.?)?\s*", "", d)
             entidad = " ".join([w for w in resto.split() if not re.search(r"\d", w)][:4]) or "VARIOS"
             mov.sugerida = "D_EXTRA:DEB. AUTOM. " + entidad
             mov.dudoso, mov.motivo = True, "Débito automático: confirmá la columna (ej. AFIP si es un plan de pagos)"
