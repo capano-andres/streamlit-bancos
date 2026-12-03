@@ -301,6 +301,7 @@ def procesar_mercadopago(archivo_pdf):
                         linea.startswith("CVU:") or
                         "mercadopago" in linea.lower() or
                         "Mercado Libre" in linea or
+                        "Fecha de generaci" in linea or
                         re.match(r"^\d+$", linea)
                     )
                     if not es_ignorable:
@@ -388,7 +389,7 @@ def convertir_a_numerico(importe_str):
 
 _RE_MOV_USD = re.compile(
     r"^(\d{2}-\d{2}-\d{4})\s*(.*?)\s*(\d{10,})\s*US\$\s*(-?[\d.,]+)"
-    r"(?:\s+\$\s*(-?[\d.,]+)\s+\$\s*([\d.,]+))?\s+US\$\s*(-?[\d.,]+)\s*$")
+    r"(?:\s*\$\s*(-?[\d.,]+)\s*\$\s*([\d.,]+))?\s*US\$\s*(-?[\d.,]+)\s*$")
 
 
 def _parsear_usd(texto_usd):
@@ -453,7 +454,7 @@ def _escribir_hoja(wb, nombre_hoja, titulo, saldo_inicial, saldo_final, nombre_t
 
     # Encabezado
     ws.merge_cells("A1:G1")
-    ws["A1"].value = f"REPORTE DE MOVIMIENTOS - {titulo}"
+    ws["A1"].value = f"REPORTE MERCADO PAGO - {titulo}"
     ws["A1"].font = Font(size=14, bold=True, color="FFFFFF")
     ws["A1"].fill = PatternFill(start_color=color_bg_main, end_color=color_bg_main, fill_type="solid")
     ws["A1"].alignment = Alignment(horizontal="center", vertical="center")

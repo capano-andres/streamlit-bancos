@@ -1,4 +1,6 @@
 """Interfaz Streamlit del resumen anual / multi-período (Galicia, Credicoop)."""
+import hashlib
+import io
 import re
 from collections import OrderedDict
 from datetime import date
@@ -32,6 +34,42 @@ def _leer(nombre, contenido, banco):
         return ga.leer_excel_mensual_cuentas(nombre, contenido, banco), None
     except ValueError as e:
         return [], str(e)
+
+
+def _pdfs_a_excel(pdfs, procesar_pdf):
+    """
+    Convierte los PDF subidos al Excel mensual con el lector del banco. Cada PDF se procesa UNA vez por sesión
+    (caché en session_state por nombre + contenido): los clics siguientes no vuelven a leer los PDF.
+    Devuelve [(nombre, xlsx_bytes | None, error | None)].
+    """
+    cache = st.session_state.setdefault("an_pdf_cache", {})
+    claves = [(f.name, hashlib.sha1(f.getvalue()).hexdigest()) for f in pdfs]
+    pendientes = [(f, k) for f, k in zip(pdfs, claves) if k not in cache]
+    if pendientes:
+        barra = st.progress(0.0)
+        for i, (f, k) in enumerate(pendientes):
+            barra.progress(i / len(pendientes), text=f"Leyendo {f.name} ({i + 1} de {len(pendientes)})…")
+            contenido = f.getvalue()
+            if ga.pdf_sin_texto(contenido):
+                cache[k] = (None, f"{f.name}: no se pudo leer, {ga.MSG_PDF_IMAGEN} Ese mes queda vacío (en 0).")
+                continue
+            buf = io.BytesIO(contenido)
+            buf.name = f.name
+            # Los mensajes del lector mensual ("Archivo Excel creado...") se descartan: acá sólo interesa el Excel
+            lugar = st.empty()
+            with lugar.container():
+                try:
+                    res = procesar_pdf(buf)
+                except Exception:
+                    res = None
+            lugar.empty()
+            cache[k] = (res, None if res else
+                        f"{f.name}: no se pudo leer con el formato elegido (¿es de este banco / formato?). "
+                        "Ese mes queda vacío (en 0).")
+        barra.empty()
+    # sólo se guardan los PDF subidos ahora (no acumular memoria)
+    st.session_state["an_pdf_cache"] = {k: cache[k] for k in claves}
+    return [(f.name,) + cache[k] for f, k in zip(pdfs, claves)]
 
 
 CAMPOS_POR_CUENTA = ("nro_cuenta", "cbu", "tipo_cuenta", "moneda", "subtitulo")
@@ -159,8 +197,9 @@ def _fmt(v):
     return f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def render(banco="GALICIA"):
-    """banco: clave de ga.BANCOS_INFO (GALICIA, CREDICOOP)."""
+def render(banco="GALICIA", procesar_pdf=None):
+    """banco: clave de ga.BANCOS_INFO (GALICIA, CREDICOOP, MERCADO PAGO).
+    procesar_pdf: lector mensual del formato elegido (PDF -> bytes del Excel mensual); permite subir los PDF."""
     # Usar todo el ancho de la pantalla en este modo (tablas con muchas columnas)
     st.markdown("<style>.block-container{max-width:100%;padding-left:2rem;padding-right:2rem;}</style>",
                 unsafe_allow_html=True)
@@ -169,11 +208,17 @@ def render(banco="GALICIA"):
     nombre_banco = banco.title()
 
     st.markdown("---")
-    st.caption(f"Subí los Excel mensuales de {nombre_banco} que genera esta app (modo 'Resumen mensual').")
+    if procesar_pdf:
+        st.caption(f"Subí los PDF de {nombre_banco} tal como los descarga el banco, o los Excel mensuales que genera "
+                   "esta app (modo 'Resumen mensual'). Se pueden mezclar.")
+    else:
+        st.caption(f"Subí los Excel mensuales de {nombre_banco} que genera esta app (modo 'Resumen mensual').")
 
     # ------------------------------------------------------------------ Paso 1
     st.header("1. Carga de resúmenes")
-    archivos = st.file_uploader(f"Excel mensuales de {nombre_banco}", type=["xlsx"], accept_multiple_files=True,
+    archivos = st.file_uploader(f"Resúmenes de {nombre_banco} (PDF o Excel mensual)" if procesar_pdf else
+                                f"Excel mensuales de {nombre_banco}",
+                                type=["xlsx", "pdf"] if procesar_pdf else ["xlsx"], accept_multiple_files=True,
                                 key=f"an_archivos_{banco}")
     anual = st.file_uploader("Anual generado por la app (opcional): para agregarle los meses de arriba",
                              type=["xlsx"], key=f"an_anual_{banco}")
@@ -197,8 +242,14 @@ def render(banco="GALICIA"):
         return
 
     periodos, errores = [], []
-    for f in archivos or []:
-        ps, err = _leer(f.name, f.getvalue(), banco)
+    archivos = archivos or []
+    pdfs = [f for f in archivos if f.name.lower().endswith(".pdf")]
+    leidos = [(f.name, f.getvalue(), None) for f in archivos if not f.name.lower().endswith(".pdf")]
+    if pdfs and procesar_pdf:
+        leidos += _pdfs_a_excel(pdfs, procesar_pdf)
+    for nombre, contenido, err in leidos:
+        if not err:
+            ps, err = _leer(nombre, contenido, banco)
         if err:
             errores.append(err)
         else:
@@ -559,11 +610,26 @@ def render(banco="GALICIA"):
                         moneda=moneda, ejercicio_nro=ejercicio, fecha_cierre=cierre,
                         saldo_anterior=periodos[0].saldo_inicial, banco=banco, subtitulo=subtitulo.strip().upper())
     config = {"identificados": identificados, "asignaciones": ss["an_asign"], "umbral": umbral, "por_fecha": por_fecha}
-    contenido = ga.generar_excel_anual(periodos, movs, cols, datos_cuenta, config=config)
     sufijo_cuenta = f" {re.sub(r'[^A-Za-z0-9 $._-]', '-', cuenta)}" if cuenta else ""
     nombre = f"{nombre_banco}{sufijo_cuenta} Resumen {periodos[0].hasta:%m-%Y} a {periodos[-1].hasta:%m-%Y}.xlsx"
-    st.download_button("Descargar Excel anual", data=contenido, file_name=nombre, type="primary",
-                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    # Armar el Excel es lo más lento (varios segundos con miles de movimientos): sólo se genera al pedirlo, y
+    # se reutiliza mientras no cambie nada (si se cambia una asignación o un dato, hay que volver a generarlo)
+    firma = hashlib.sha1(repr((
+        sorted(datos_cuenta.items(), key=str), repr(config), [c.clave for c in cols],
+        [(p.etiqueta, p.saldo_inicial, p.saldo_final, p.vacio) for p in periodos],
+        [(m.periodo_idx, m.lado, m.fecha, m.descripcion, m.importe, m.columna, m.detalle) for m in movs],
+    )).encode("utf-8")).hexdigest()
+    generado = ss.get("an_excel")
+    if not generado or generado[0] != firma:
+        if generado:
+            st.info("Hubo cambios desde la última vez: volvé a generar el Excel.")
+        if st.button("Generar Excel anual", type="primary"):
+            with st.spinner("Armando el Excel…"):
+                ss["an_excel"] = (firma, ga.generar_excel_anual(periodos, movs, cols, datos_cuenta, config=config))
+            generado = ss["an_excel"]
+    if generado and generado[0] == firma:
+        st.download_button("Descargar Excel anual", data=generado[1], file_name=nombre, type="primary",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     st.caption("El anual guarda los identificados, las asignaciones y los datos de la cuenta: para seguir con este "
                "cliente, subilo en 'Anual generado por la app'.")
 

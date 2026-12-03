@@ -34,6 +34,7 @@ UMBRAL_TERCEROS = None  # transferencias a terceros: columna propia si superan e
 BANCOS_INFO = {
     "GALICIA": "30-50000173-5",
     "CREDICOOP": "30-57142135-2",
+    "MERCADO PAGO": "30-70308853-4",  # Mercado Libre S.R.L.
 }
 
 # Formatos de la planilla original
@@ -234,6 +235,21 @@ MARCAS_TARJETA = {
 # Utilidades de texto
 # ---------------------------------------------------------------------------
 
+def pdf_sin_texto(contenido, paginas=3):
+    """True si el PDF no tiene texto (escaneado o guardado con 'Imprimir como PDF' como imagen)."""
+    import PyPDF2
+    try:
+        reader = PyPDF2.PdfReader(io.BytesIO(contenido))
+        texto = "".join((p.extract_text() or "") for p in reader.pages[:paginas])
+    except Exception:
+        return False  # que lo intente el lector del banco y muestre su error
+    return len(texto.strip()) < 20
+
+
+MSG_PDF_IMAGEN = ("el PDF es una imagen (no tiene texto): suele pasar si se guardó con 'Imprimir como PDF' o si es "
+                  "un escaneo. Descargalo de nuevo desde el banco.")
+
+
 def normalizar(texto):
     """Mayúsculas, sin acentos, espacios simples."""
     if texto is None:
@@ -275,6 +291,8 @@ PREFIJOS_TRANSFERENCIA = [
     "TRANSF. FONDOS ENTRE BANCOS",
     "TRANSFERENCIA DE CUENTA PROPIA",
     "TRANSF. CTAS PROPIAS",
+    "TRANSFERENCIA RECIBIDA",  # Mercado Pago: "Transferencia recibida <nombre>"
+    "TRANSFERENCIA ENVIADA",   # Mercado Pago: "Transferencia enviada <nombre>"
 ]
 PALABRAS_RUIDO = {"VARIOS", "FACTURA", "FACTURAS", "EXPENSAS", "CU", "NO"}
 
@@ -405,12 +423,33 @@ def _parse_fecha(s):
     return None
 
 
+def _periodo_en_texto(texto):
+    """'Del 1 al 30 de abril de 2026' / 'Del 15 de marzo al 14 de abril de 2026' -> [desde, hasta] (o [])."""
+    m = re.search(r"DEL\s+(\d{1,2})(?:\s+DE\s+([A-Z]+))?(?:\s+(?:DE\s+)?(\d{4}))?\s+AL\s+(\d{1,2})\s+DE\s+([A-Z]+)"
+                  r"(?:\s+(?:DE\s+)?(\d{4}))", normalizar(texto))
+    if not m or m.group(5) not in MESES:
+        return []
+    d1, mes1, a1, d2, mes2, a2 = m.groups()
+    a2 = int(a2)
+    hasta_m = MESES.index(m.group(5)) + 1
+    desde_m = MESES.index(mes1) + 1 if mes1 in MESES else hasta_m
+    a1 = int(a1) if a1 else (a2 - 1 if desde_m > hasta_m else a2)
+    try:
+        return [date(a1, desde_m, int(d1)), date(a2, hasta_m, int(d2))]
+    except ValueError:
+        return []
+
+
 def _detectar_banco(ws):
     """Banco según el título 'REPORTE <BANCO> - <TITULAR>' del Excel mensual."""
     titulo = normalizar(ws.cell(1, 1).value)
     for banco in BANCOS_INFO:
         if banco in titulo or banco in normalizar(ws.title):
             return banco
+    # Billeteras: Excel con el CVU como título u hoja (ej. Mercado Pago, versiones anteriores de la app)
+    m = re.search(r"\b0000(\d{4})\d{14}\b", f"{titulo} {ws.title}")
+    if m and PSP_CVU.get(m.group(1)) in BANCOS_INFO:
+        return PSP_CVU[m.group(1)]
     return ""
 
 
@@ -466,6 +505,9 @@ def leer_excel_mensual_cuentas(nombre_archivo, contenido, banco_esperado=None):
     out = []
     for ws in hojas:
         cuenta = _nombre_cuenta(ws, varias)
+        # Mercado Pago: la hoja en pesos se llama "<CVU>" o "ARS <CVU>" según el mes traiga o no la cuenta en
+        # dólares; es la misma cuenta
+        cuenta = re.sub(r"^ARS\s+(?=\d{22}$)", "", cuenta)
         p = _leer_hoja_mensual(ws, nombre_archivo + (f" [{cuenta}]" if varias else ""), banco_esperado)
         p.cuenta, p.moneda = cuenta, _moneda_hoja(ws, cuenta)
         out.append(p)
@@ -532,6 +574,8 @@ def _leer_hoja_mensual(ws, nombre_archivo, banco_esperado=None):
 
     fechas = re.findall(r"\d{2}/\d{2}/\d{4}", periodo_txt)
     fechas = [datetime.strptime(x, "%d/%m/%Y").date() for x in fechas]
+    if len(fechas) < 2:
+        fechas = _periodo_en_texto(periodo_txt)
     if len(fechas) >= 2:
         desde, hasta = min(fechas), max(fechas)
     else:
@@ -810,6 +854,26 @@ REGLAS_DEBITO = [
 
 # Reglas propias de cada banco: se evalúan antes que las generales
 REGLAS_BANCO = {
+    "MERCADO PAGO": {
+        "C": [
+            (r"DINERO PLUS|DINERO EXPRESS|MONTO SOLICITADO|CREDITOS? DE MERCADO PAGO", "C_EXTRA:CREDITO PRESTAMO"),
+            (r"^PAGO CANCELADO|^CANCELACION DE PAGO", "C_DEV_OTRAS"),
+            (r"^LIQUIDACION DE DINERO|^DINERO RECIBIDO|^COBRO", "C_EXTRA:COBROS MERCADO PAGO"),
+            (r"^RENDIMIENTOS?", "C_INTERESES"),
+            (r"COMPRA DE DOLAR", "C_EXTRA:COMPRA MONEDA EXTRANJERA"),  # cuenta en dólares: entran los comprados
+        ],
+        "D": [
+            (r"CREDITOS? DE MERCADO PAGO|PAGO DE CUOTA", "D_PRESTAMO"),
+            (r"VENTA DE DOLAR", "D_EXTRA:VENTA MONEDA EXTRANJERA"),  # cuenta en dólares: salen los vendidos
+            (r"DEBITO POR DEUDA.*(IIBB|INGRESOS BRUTOS)", "D_EXTRA:PAGO IIBB"),
+            (r"FACTURAS? (VENCIDAS? )?DE MERCADO LIBRE", "D_EXTRA:FACTURAS MERCADO LIBRE"),  # cargos de venta MELI
+            (r"DEBITO POR DEUDA.*(VALOR AGREGADO|GANANCIAS|AUTONOMOS|MONOTRIBUTO|AFIP|ARCA)", "D_AFIP"),
+            (r"^TRANSFERENCIA ENVIADA", "TERCEROS"),
+            # Pagos con QR / a comercios / compras (las tarjetas, AFIP y servicios siguen con las reglas generales)
+            (r"^(PAGO|COMPRA)\b(?!.*(VISA|MASTER|AMEX|AMERICAN EXPRESS|NARANJA|CABAL|DINERS|AFIP|ARCA|VEP|SERVICIO))",
+             "D_EXTRA:PAGOS Y COMPRAS"),
+        ],
+    },
     "CREDICOOP": {
         "C": [
             (r"PAGO A COMERCIOS PRISMA|TARJETA NARANJA", "C_TARJ"),

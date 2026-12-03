@@ -154,7 +154,7 @@ if _ejemplo:
 
 # Modo anual / multi-período (bancos con resumen anual)
 BANCOS_ANUAL = {"Galicia": "GALICIA", "Galicia Más": "GALICIA", "Credicoop": "CREDICOOP",
-                "Credicoop (Formato 2)": "CREDICOOP"}
+                "Credicoop (Formato 2)": "CREDICOOP", "MercadoPago": "MERCADO PAGO"}
 if banco_seleccionado in BANCOS_ANUAL:
     modo = st.radio(
         "Modo",
@@ -164,7 +164,8 @@ if banco_seleccionado in BANCOS_ANUAL:
     )
     if modo.startswith("Resumen anual"):
         from galicia_anual_app import render as render_anual
-        render_anual(BANCOS_ANUAL[banco_seleccionado])
+        render_anual(BANCOS_ANUAL[banco_seleccionado],
+                     procesar_pdf=lambda f: procesar_banco(banco_seleccionado, f))
         st.stop()
     if modo.startswith("Completar"):
         from completar_mes_app import render as render_completar
@@ -199,6 +200,10 @@ if archivo_pdf is not None:
 
     # Procesar el archivo según el banco seleccionado
     resultado = procesar_banco(banco_seleccionado, archivo_pdf)
+    if resultado is None:
+        from galicia_anual import pdf_sin_texto, MSG_PDF_IMAGEN
+        if pdf_sin_texto(archivo_pdf.getvalue()):
+            st.error(f"No se pudo leer '{archivo_pdf.name}': {MSG_PDF_IMAGEN}")
 
     if resultado is not None:
         # Determinar el nombre del archivo según el banco
