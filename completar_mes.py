@@ -20,7 +20,7 @@ import os
 import re
 from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 
 from openpyxl import load_workbook
 from openpyxl.comments import Comment
@@ -72,6 +72,7 @@ class Planilla:
     saldo_anterior: float = None
     sociedad: str = ""
     cuit: str = ""
+    cierre: object = None            # fecha de cierre del ejercicio (DATOS CUENTAS J2, o 31/12 del año J4)
     advertencias: list = field(default_factory=list)
 
     def col(self, etiqueta):
@@ -187,7 +188,28 @@ def leer_planilla(contenido):
             p.cuit = re.sub(r"\D", "", str(wsd["D3"].value or ""))
             v = wsd["J5"].value
             p.saldo_anterior = float(v) if isinstance(v, (int, float)) else None
+            cierre, anio = wsd["J2"].value, wsd["J4"].value
+            if isinstance(cierre, datetime):
+                p.cierre = cierre.date()
+            elif isinstance(cierre, date):
+                p.cierre = cierre
+            else:
+                m = re.search(r"(20\d{2})", str(anio or ""))
+                if m:
+                    p.cierre = date(int(m.group(1)), 12, 31)
     return p
+
+
+def meses_planilla(planilla, periodos):
+    """
+    [(año, mes)] del ejercicio de la planilla: los 12 meses que terminan en el cierre (DATOS CUENTAS). Si la
+    planilla no lo informa, los 12 meses que terminan en el último mes de los extractos.
+    """
+    cierre = planilla.cierre
+    if not cierre:
+        ult = max(p.hasta for p in periodos if not p.vacio)
+        cierre = date(ult.year, ult.month, 1)
+    return ga.meses_ejercicio(cierre)
 
 
 # ---------------------------------------------------------------------------
@@ -231,14 +253,47 @@ def mes_tiene_datos(planilla, mes):
     return bool(valores_bloque(planilla, mes))
 
 
+def neto_bloque(planilla, mes):
+    """Créditos - débitos cargados en el bloque del mes."""
+    lado = {c.letra: c.lado for c in planilla.columnas}
+    return round(sum(sum(v) if lado[l] == "C" else -sum(v) for l, v in valores_bloque(planilla, mes).items()), 2)
+
+
+def ya_cargados(planilla, periodos, asignaciones):
+    """
+    Índices de las asignaciones cuyo importe ya está en el bloque del mes (mismo lado: crédito / débito).
+    Sirve para completar un mes cargado en parte (ej. del 1 al 27) sin duplicar lo que ya estaba: cada importe
+    de la planilla "cubre" un solo movimiento.
+    """
+    lado = {c.letra: c.lado for c in planilla.columnas}
+    disponibles = {}
+    out = set()
+    for i, a in enumerate(asignaciones):
+        mes = periodos[a.mov.periodo_idx].hasta.month
+        if mes not in planilla.bloques:
+            continue
+        if mes not in disponibles:
+            cnt = Counter()
+            for l, vals in valores_bloque(planilla, mes).items():
+                for v in vals:
+                    cnt[(lado[l], round(v, 2))] += 1
+            disponibles[mes] = cnt
+        k = (a.mov.lado, round(a.mov.importe, 2))
+        if disponibles[mes][k] > 0:
+            disponibles[mes][k] -= 1
+            out.add(i)
+    return out
+
+
 def saldo_al_inicio(planilla, mes):
     """Saldo anterior + créditos - débitos de los meses cargados antes de `mes` (None si falta el saldo anterior)."""
     if planilla.saldo_anterior is None:
         return None
     saldo = planilla.saldo_anterior
     lado = {c.letra: c.lado for c in planilla.columnas}
-    for m in range(1, mes):
-        if m not in planilla.bloques:
+    fila = planilla.bloques[mes].fila_mes
+    for m, b in planilla.bloques.items():
+        if b.fila_mes >= fila:
             continue
         for letra, vals in valores_bloque(planilla, m).items():
             saldo += sum(vals) if lado[letra] == "C" else -sum(vals)
@@ -641,26 +696,31 @@ def completar(planilla, periodos, asignaciones, sobrescribir=False, comentarios=
         if not b:
             adv.append(f"La planilla no tiene bloque para {ga.MESES[mes - 1]}: no se completó.")
             continue
-        if mes_tiene_datos(planilla, mes):
-            if not sobrescribir:
-                adv.append(f"{ga.MESES[mes - 1]} ya tiene importes cargados: no se modificó (marcá 'sobrescribir').")
-                continue
+        # sobrescribir: True (todos los meses) o conjunto de meses a reemplazar por completo
+        reemplazar = sobrescribir is True or (isinstance(sobrescribir, (set, list, tuple)) and mes in sobrescribir)
+        if reemplazar and mes_tiene_datos(planilla, mes):
             for r in b.filas:
                 for c in planilla.columnas:
                     cell = ws.cell(r, c.idx)
                     if _importes_celda(cell.value):
                         cell.value = None
                         cell.comment = None
-        # Si algún importe no entra, se agregan filas al bloque (+1 renglón libre antes de TOTALES)
-        mayor = max(len(lista) for lista in por_col.values())
-        if mayor > len(b.filas):
+
+        def libres(col):
+            return [r for r in b.filas if ws.cell(r, col.idx).value in (None, "")]
+
+        # Se escribe en los renglones libres de cada columna (lo ya cargado no se toca). Si algún importe no
+        # entra, se agregan filas al bloque (+1 renglón libre antes de TOTALES)
+        cols = {c.letra: c for c in planilla.columnas}
+        faltan = max(len(lista) - len(libres(cols[letra])) for letra, lista in por_col.items())
+        if faltan > 0:
             antes = len(b.filas)
-            agregadas = _ampliar_bloque(planilla, b, mayor + 1)
+            agregadas = _ampliar_bloque(planilla, b, len(b.filas) + faltan + 1)
             adv.append(f"{ga.MESES[mes - 1]}: se agregaron {agregadas} fila(s) al bloque ({antes} → {len(b.filas)}) "
-                       f"para que entren los {mayor} importes de la columna más cargada.")
-        filas = b.filas
+                       f"para que entren todos los importes.")
         for letra, lista in por_col.items():
-            col = next(c for c in planilla.columnas if c.letra == letra)
+            col = cols[letra]
+            filas = libres(col)
             for i, a in enumerate(lista):
                 cell = ws.cell(filas[i], col.idx, round(a.mov.importe, 2))
                 if comentarios:

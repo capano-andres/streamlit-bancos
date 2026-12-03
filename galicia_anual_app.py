@@ -36,13 +36,13 @@ def _leer(nombre, contenido, banco):
         return [], str(e)
 
 
-def _pdfs_a_excel(pdfs, procesar_pdf):
+def _pdfs_a_excel(pdfs, procesar_pdf, cache_key="an_pdf_cache"):
     """
     Convierte los PDF subidos al Excel mensual con el lector del banco. Cada PDF se procesa UNA vez por sesión
     (caché en session_state por nombre + contenido): los clics siguientes no vuelven a leer los PDF.
     Devuelve [(nombre, xlsx_bytes | None, error | None)].
     """
-    cache = st.session_state.setdefault("an_pdf_cache", {})
+    cache = st.session_state.setdefault(cache_key, {})
     claves = [(f.name, hashlib.sha1(f.getvalue()).hexdigest()) for f in pdfs]
     pendientes = [(f, k) for f, k in zip(pdfs, claves) if k not in cache]
     if pendientes:
@@ -68,7 +68,7 @@ def _pdfs_a_excel(pdfs, procesar_pdf):
                         "Ese mes queda vacío (en 0).")
         barra.empty()
     # sólo se guardan los PDF subidos ahora (no acumular memoria)
-    st.session_state["an_pdf_cache"] = {k: cache[k] for k in claves}
+    st.session_state[cache_key] = {k: cache[k] for k in claves}
     return [(f.name,) + cache[k] for f, k in zip(pdfs, claves)]
 
 

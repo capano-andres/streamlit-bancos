@@ -16,23 +16,43 @@ def _fmt(v):
 @st.cache_data(show_spinner=False)
 def _leer_mensual(nombre, contenido, banco):
     try:
-        return ga.leer_excel_mensual(nombre, contenido, banco), None
+        return ga.leer_excel_mensual_cuentas(nombre, contenido, banco), None
     except ValueError as e:
-        return None, str(e)
+        return [], str(e)
 
 
-def _leer_mensuales(archivos, banco):
+def _leer_mensuales(archivos, banco, procesar_pdf=None, cache_key="cm_pdf_cache"):
+    """Períodos (todas las cuentas) de los Excel mensuales y/o PDF subidos."""
+    from galicia_anual_app import _pdfs_a_excel
+    archivos = archivos or []
+    pdfs = [f for f in archivos if f.name.lower().endswith(".pdf")]
+    leidos = [(f.name, f.getvalue(), None) for f in archivos if not f.name.lower().endswith(".pdf")]
+    if pdfs and procesar_pdf:
+        leidos += _pdfs_a_excel(pdfs, procesar_pdf, cache_key=cache_key)
     periodos = []
-    for f in archivos or []:
-        p, err = _leer_mensual(f.name, f.getvalue(), banco)
+    for nombre, contenido, err in leidos:
+        ps = []
+        if not err:
+            ps, err = _leer_mensual(nombre, contenido, banco)
         if err:
             st.error(err)
         else:
-            periodos.append(p)
+            periodos.extend(ps)
     return periodos
 
 
-def render(banco="GALICIA"):
+def _elegir_cuenta(periodos, key):
+    """Resúmenes con varias cuentas (ej. pesos y dólares): se completa la planilla de una cuenta."""
+    cuentas = list(dict.fromkeys(p.cuenta for p in periodos))
+    if len(cuentas) <= 1:
+        return periodos
+    etiquetas = {f"{c or 'Cuenta principal'} ({next(p.moneda for p in periodos if p.cuenta == c)})": c for c in cuentas}
+    elegida = etiquetas[st.selectbox("Los resúmenes traen varias cuentas: ¿cuál corresponde a esta planilla?",
+                                     list(etiquetas), key=key)]
+    return [p for p in periodos if p.cuenta == elegida]
+
+
+def render(banco="GALICIA", procesar_pdf=None):
     ss = st.session_state
     nombre_banco = banco.title()
     st.markdown("---")
@@ -42,10 +62,14 @@ def render(banco="GALICIA"):
     # ------------------------------------------------------------------ 1. Archivos
     st.header("1. Archivos")
     arch_planilla = st.file_uploader("Planilla anual (Excel con hoja EXTRACTO)", type=["xlsx"], key=f"cm_planilla_{banco}")
-    arch_meses = st.file_uploader(f"Extracto(s) a completar: Excel mensual de {nombre_banco} generado por la app",
-                                  type=["xlsx"], accept_multiple_files=True, key=f"cm_meses_{banco}")
+    tipos = ["xlsx", "pdf"] if procesar_pdf else ["xlsx"]
+    arch_meses = st.file_uploader(f"Extracto(s) a completar: PDF de {nombre_banco} o Excel mensual generado por la app"
+                                  if procesar_pdf else
+                                  f"Extracto(s) a completar: Excel mensual de {nombre_banco} generado por la app",
+                                  type=tipos, accept_multiple_files=True, key=f"cm_meses_{banco}")
     if not arch_planilla or not arch_meses:
-        st.info("Subí la planilla anual y al menos un Excel mensual.")
+        st.info("Subí la planilla anual y al menos un extracto (PDF o Excel mensual)." if procesar_pdf else
+                "Subí la planilla anual y al menos un Excel mensual.")
         return
 
     try:
@@ -53,12 +77,31 @@ def render(banco="GALICIA"):
     except ValueError as e:
         st.error(str(e))
         return
-    periodos = _leer_mensuales(arch_meses, banco)
+    periodos = _elegir_cuenta(_leer_mensuales(arch_meses, banco, procesar_pdf), key="cm_cuenta")
     if not periodos:
         return
     periodos, advertencias = ga.preparar_periodos(periodos)
     for a in advertencias:
         st.warning(a)
+    originales = [p for p in periodos if not p.vacio]
+    # Cada movimiento va al mes de SU FECHA (un resumen del 28/08 al 01/10 aporta a agosto, septiembre y octubre)
+    periodos, adv_fecha = ga.reagrupar_por_fecha(periodos)
+    for a in adv_fecha:
+        st.warning(a)
+    ventana = set(cm.meses_planilla(planilla, originales))
+    fuera = [p for p in periodos if (p.hasta.year, p.hasta.month) not in ventana and (p.creditos or p.debitos)]
+    if fuera:
+        st.info("Movimientos fuera del ejercicio de la planilla (no se cargan): "
+                + ", ".join(f"{ga.MESES[p.hasta.month - 1]} {p.hasta.year}" for p in fuera))
+    periodos = [p for p in periodos if (p.hasta.year, p.hasta.month) in ventana]
+    if not periodos:
+        st.error("Ningún movimiento cae dentro del ejercicio de la planilla.")
+        return
+
+    def cubierto(p):
+        """El mes está entero dentro de los resúmenes subidos (si no, hay días que el extracto no trae)."""
+        return any(o.desde <= p.desde and o.hasta >= p.hasta for o in originales) or (
+            min(o.desde for o in originales) <= p.desde and max(o.hasta for o in originales) >= p.hasta)
 
     # Memoria del cliente (disco + sesión)
     clave_cliente = cm.ruta_memoria(planilla)
@@ -72,39 +115,40 @@ def render(banco="GALICIA"):
              f"{len(planilla.columnas)} columnas ({len(planilla.de_lado('C'))} de crédito) · "
              f"criterios recordados para este cliente: **{len(memoria)}**")
 
-    filas = []
-    sobrescribir = {}
-    for p in periodos:
-        mes = p.hasta.month
-        if mes not in planilla.bloques:
-            st.error(f"La planilla no tiene bloque para {ga.MESES[mes - 1]}.")
-            continue
-        ocupado = cm.mes_tiene_datos(planilla, mes)
-        saldo_pl = cm.saldo_al_inicio(planilla, mes)
-        empalma = saldo_pl is None or abs(saldo_pl - p.saldo_inicial) <= 0.01
-        filas.append({"Mes": ga.MESES[mes - 1], "Archivo": p.archivo,
-                      "Bloque en la planilla": "ya tiene importes" if ocupado else "vacío",
-                      "Saldo planilla al inicio": _fmt(saldo_pl) if saldo_pl is not None else "-",
-                      "Saldo inicial extracto": _fmt(p.saldo_inicial),
-                      "Empalme": "✅" if empalma else "❌"})
-        if ocupado:
-            sobrescribir[mes] = True
-        if not empalma:
-            st.warning(f"{ga.MESES[mes - 1]}: el saldo de la planilla al inicio del mes ({_fmt(saldo_pl)}) no coincide "
-                       f"con el saldo inicial del extracto ({_fmt(p.saldo_inicial)}). ¿Falta cargar un mes anterior?")
-    st.dataframe(pd.DataFrame(filas), hide_index=True, use_container_width=True)
-    pisar = False
-    if sobrescribir:
-        pisar = st.checkbox("Algún mes ya tiene importes: reemplazarlos con los del extracto", key="cm_pisar")
+    sin_bloque = [p for p in periodos if p.hasta.month not in planilla.bloques]
+    for p in sin_bloque:
+        st.error(f"La planilla no tiene bloque para {ga.MESES[p.hasta.month - 1]}.")
+    periodos = [p for p in periodos if p not in sin_bloque]
+    if not periodos:
+        return
+    ocupados = [p for p in periodos if (p.creditos or p.debitos) and cm.mes_tiene_datos(planilla, p.hasta.month)]
+    pisar = set()
+    if ocupados:
+        nombres = {ga.MESES[p.hasta.month - 1]: p for p in ocupados}
+        st.caption("En los meses que ya tienen importes se agregan sólo los movimientos que faltan (se buscan por "
+                   "importe). Si el mes está cargado de otra forma (por resumen, o con importes sumados en una celda), "
+                   "elegilo acá para reemplazarlo entero con los movimientos del extracto.")
+        elegidos = st.multiselect("Meses a reemplazar por completo", list(nombres), key="cm_pisar_meses")
+        pisar = {nombres[n].hasta.month for n in elegidos}
+        parciales = [nombres[n] for n in elegidos if not cubierto(nombres[n])]
+        if parciales:
+            st.warning("Los resúmenes subidos no cubren el mes entero en: "
+                       + ", ".join(ga.MESES[p.hasta.month - 1] for p in parciales)
+                       + ". Al reemplazar se pierden los días que no trae el extracto.")
 
     # ------------------------------------------------------------------ Aprendizaje / memoria
     with st.expander("Primera vez con este cliente: aprender de los meses ya cargados", expanded=not memoria):
         st.caption("Subí los Excel mensuales de meses que YA están cargados en la planilla: la app compara cada "
                    "movimiento con la planilla y aprende a qué columna va cada concepto o contraparte.")
-        previos_arch = st.file_uploader("Excel mensuales de meses ya cargados", type=["xlsx"],
+        previos_arch = st.file_uploader("PDF o Excel mensuales de meses ya cargados" if procesar_pdf else
+                                        "Excel mensuales de meses ya cargados", type=tipos,
                                         accept_multiple_files=True, key=f"cm_previos_{banco}")
         if previos_arch and st.button("Aprender"):
-            previos, _ = ga.preparar_periodos(_leer_mensuales(previos_arch, banco))
+            cuenta = periodos[0].cuenta
+            previos = [p for p in _leer_mensuales(previos_arch, banco, procesar_pdf, cache_key="cm_pdf_cache_prev")
+                       if p.cuenta == cuenta]
+            previos, _ = ga.preparar_periodos(previos)
+            previos, _ = ga.reagrupar_por_fecha(previos)
             movs_prev, _ = ga.clasificar(previos, [], {}, planilla.cuit, umbral=None)
             aprendido, ok, tot = cm.aprender_de_meses(planilla, previos, movs_prev)
             nuevos = {k: v for k, v in aprendido.items() if k not in memoria}  # lo elegido a mano no se pisa
@@ -125,8 +169,37 @@ def render(banco="GALICIA"):
             except Exception as e:
                 st.error(f"No se pudo leer la memoria: {e}")
 
+    # Movimientos ya cargados en la planilla (mes cargado en parte): no se vuelven a escribir
+    asigs_todas = cm.clasificar_mes(planilla, periodos, memoria, planilla.cuit)
+    ya = {i for i in cm.ya_cargados(planilla, periodos, asigs_todas)
+          if periodos[asigs_todas[i].mov.periodo_idx].hasta.month not in pisar}
+    asigs = [a for i, a in enumerate(asigs_todas) if i not in ya]
+    filas = []
+    ajuste = 0.0  # lo que cambia en meses anteriores de esta misma tanda (agregados / reemplazados)
+    for pi, p in enumerate(periodos):
+        mes = p.hasta.month
+        if not (p.creditos or p.debitos):
+            continue
+        nuevos = [a for a in asigs if a.mov.periodo_idx == pi]
+        neto_nuevos = sum(a.mov.importe if a.mov.lado == "C" else -a.mov.importe for a in nuevos)
+        neto_actual = cm.neto_bloque(planilla, mes)
+        saldo_ini = cm.saldo_al_inicio(planilla, mes)
+        saldo_pl = None if saldo_ini is None else round(
+            saldo_ini + ajuste + (0 if mes in pisar else neto_actual) + neto_nuevos, 2)
+        ajuste += neto_nuevos - (neto_actual if mes in pisar else 0)
+        filas.append({"Mes": f"{ga.MESES[mes - 1]} {p.hasta.year}", "Archivo": p.archivo,
+                      "Movimientos": len(p.creditos) + len(p.debitos),
+                      "Ya en la planilla": sum(1 for i in ya if asigs_todas[i].mov.periodo_idx == pi),
+                      "A agregar": len(nuevos),
+                      "Saldo planilla al cierre": _fmt(saldo_pl) if saldo_pl is not None else "-",
+                      "Saldo extracto al cierre": _fmt(p.saldo_final),
+                      "Control": "-" if saldo_pl is None else ("✅" if abs(saldo_pl - p.saldo_final) <= 0.01 else "❌")})
+    st.dataframe(pd.DataFrame(filas), hide_index=True, use_container_width=True)
+    st.caption("Cada movimiento va al mes de su fecha. 'Saldo planilla al cierre' es el saldo que va a quedar en la "
+               "planilla al final del mes después de completar; si no coincide con el del extracto, falta o sobra algo "
+               "(por ej. un mes anterior sin cargar, o días del mes que no trae ningún resumen subido).")
+
     # ------------------------------------------------------------------ 2. Revisión
-    asigs = cm.clasificar_mes(planilla, periodos, memoria, planilla.cuit)
     st.header("2. Revisión")
     dudosos = [a for a in asigs if a.dudoso]
     ver_todos = st.checkbox("Mostrar todos los movimientos", key="cm_ver_todos")
@@ -179,7 +252,7 @@ def render(banco="GALICIA"):
 
     resumen = {}
     for a in asigs:
-        k = (ga.MESES[periodos[a.mov.periodo_idx].hasta.month - 1], a.col.etiqueta)
+        k = (ga.MESES[periodos[a.mov.periodo_idx].hasta.month - 1], a.col.etiqueta)  # sólo lo que se agrega
         resumen[k] = resumen.get(k, 0) + a.mov.importe
     with st.expander("Vista previa: total por columna"):
         st.dataframe(pd.DataFrame([{"Mes": m, "Columna": c, "Total": _fmt(v)} for (m, c), v in resumen.items()]),
@@ -192,6 +265,9 @@ def render(banco="GALICIA"):
     comentarios = st.checkbox("Agregar fecha y descripción como comentario en cada importe", value=True, key="cm_coment")
     planilla_w = cm.leer_planilla(arch_planilla.getvalue())  # copia limpia para escribir
     asigs_w = cm.clasificar_mes(planilla_w, periodos, memoria, planilla.cuit)
+    ya_w = {i for i in cm.ya_cargados(planilla_w, periodos, asigs_w)
+            if periodos[asigs_w[i].mov.periodo_idx].hasta.month not in pisar}
+    asigs_w = [a for i, a in enumerate(asigs_w) if i not in ya_w]
     contenido, adv = cm.completar(planilla_w, periodos, asigs_w, sobrescribir=pisar, comentarios=comentarios)
     for a in adv:
         st.warning(a)

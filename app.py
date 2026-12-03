@@ -166,7 +166,8 @@ if banco_seleccionado in BANCOS_ANUAL:
         st.stop()
     if modo.startswith("Completar"):
         from completar_mes_app import render as render_completar
-        render_completar(BANCOS_ANUAL[banco_seleccionado])
+        render_completar(BANCOS_ANUAL[banco_seleccionado],
+                         procesar_pdf=lambda f: procesar_banco(banco_seleccionado, f))
         st.stop()
 
 # Subida de archivo PDF
