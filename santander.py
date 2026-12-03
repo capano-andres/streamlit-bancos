@@ -46,10 +46,11 @@ def procesar_santander_rio(archivo_pdf):
         f_desde = None
         f_hasta = None
         for l in lineas_raw[:30]:
+            # Sólo el primer Desde/Hasta (el del período): más abajo puede haber otros (ej. "Límite ... Hasta: 26/08/26")
             match_d = re.search(r"Desde:\s*(\d{2}/\d{2}/\d{2,4})", l)
-            if match_d: f_desde = match_d.group(1)
+            if match_d and not f_desde: f_desde = match_d.group(1)
             match_h = re.search(r"Hasta:\s*(\d{2}/\d{2}/\d{2,4})", l)
-            if match_h: f_hasta = match_h.group(1)
+            if match_h and not f_hasta: f_hasta = match_h.group(1)
         
         if f_desde and f_hasta:
             periodo_global = f"Del {f_desde} al {f_hasta}"

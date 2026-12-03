@@ -35,6 +35,7 @@ BANCOS_INFO = {
     "GALICIA": "30-50000173-5",
     "CREDICOOP": "30-57142135-2",
     "MERCADO PAGO": "30-70308853-4",  # Mercado Libre S.R.L.
+    "SANTANDER": "30-50000845-4",
 }
 
 # Formatos de la planilla original
@@ -320,6 +321,13 @@ PATRONES_CREDICOOP = [
     (re.compile(r"\(DEBIN\)(?: DIST TITULAR)?\s+(\d{11})-VAR-(.+?)(?: CBU ORIGEN:\s*(\d{22}))?$"), 1, 2, 3, True),
     (re.compile(r"PAGO CT PEI - DIST TIT\s+(\d{7,8})-PCT-(.+)$"), 1, 2, None, False),  # PEI (número = DNI)
     (re.compile(r"ORD\.:\s*(\d{11})-(.+)$"), 1, 2, None, True),                        # Interbanking
+    # Santander: "Pago a proveedores 123BSM TRANSPORTES SA CUIT 306956 01855" (CUIT partido)
+    (re.compile(r"^PAGO A PROVEEDORES\s+\d*\s*(.+?)\s+CUIT\s+([\d ]{11,14})"), 2, 1, None, True),
+    # Santander: "Transferencia recibida De GARCIA, JUAN / - fac /", "Credito transf online banking emp De X /",
+    # "Transferencia ctas mobile banking A X /" (sólo nombre)
+    (re.compile(r"^(?:TRANSFERENCIA (?:RECIBIDA|REALIZADA|NO GRAVADA|INMEDIATA)|CREDITO TRANSF ONLINE BANKING|"
+                r"DEBITO TRANSF POR (?:ONLINE|MOBILE) BANKING|TRANSFERENCIA CTAS (?:MOBILE|ONLINE) BANKING)"
+                r"[^/]*?\s(?:DE|A)\s+([^/]+?)\s*/"), None, 1, None, False),
 ]
 
 
@@ -334,7 +342,8 @@ def extraer_contraparte(descripcion):
         m = rx.search(d)
         if m:
             cbu = (m.group(g_cbu) or "") if g_cbu else ""
-            return Contraparte(cuit=m.group(g_id) if es_cuit else "", nombre=_limpiar_nombre(m.group(g_nom)),
+            cuit = re.sub(r"\D", "", m.group(g_id)) if g_id and es_cuit else ""
+            return Contraparte(cuit=cuit if len(cuit) == 11 else "", nombre=_limpiar_nombre(m.group(g_nom)),
                                cbu=cbu, banco=banco_por_cbu(cbu, d))
     resto = None
     for pref in PREFIJOS_TRANSFERENCIA:
@@ -353,6 +362,7 @@ def extraer_contraparte(descripcion):
         m_num = re.search(r"\d{8,}", resto)
         corte = m_num.start() if m_num else len(resto)
     nombre = resto[:corte]
+    nombre = re.sub(r"^-?\s*CREDIN\b.*$", "", nombre)  # Santander: "- credin Id debin xxx" (sin nombre)
     nombre = re.sub(r"^((CU|NO|RECIBIDAS?|PARTICULARES|EMPRESAS?)\s+)+", "", nombre)
     nombre = re.sub(r"[/,]", " ", nombre)
     nombre = " ".join(w for w in nombre.split() if w not in PALABRAS_RUIDO).strip()
@@ -575,6 +585,9 @@ def _leer_hoja_mensual(ws, nombre_archivo, banco_esperado=None):
     fechas = re.findall(r"\d{2}/\d{2}/\d{4}", periodo_txt)
     fechas = [datetime.strptime(x, "%d/%m/%Y").date() for x in fechas]
     if len(fechas) < 2:
+        fechas = [datetime.strptime(x, "%d/%m/%y").date()
+                  for x in re.findall(r"\b\d{2}/\d{2}/\d{2}\b", periodo_txt)]
+    if len(fechas) < 2:
         fechas = _periodo_en_texto(periodo_txt)
     if len(fechas) >= 2:
         desde, hasta = min(fechas), max(fechas)
@@ -614,10 +627,13 @@ def preparar_periodos(periodos):
     for p in periodos:
         if abs(p.control) > 0.01:
             advertencias.append(f"{p.etiqueta} ({p.archivo}): el control de saldos no cierra (diferencia {p.control:,.2f}).")
-    etiquetas = [p.etiqueta for p in periodos]
-    for e in sorted(set(etiquetas)):
-        if etiquetas.count(e) > 1:
-            advertencias.append(f"Hay {etiquetas.count(e)} resúmenes que cierran en {e}: revisá si hay archivos duplicados.")
+    # Duplicados = mismo período (desde/hasta). Dos resúmenes consecutivos que cierran en el mismo mes (ej. Santander:
+    # 29/05-02/07 y 03/07-30/07) no son duplicados; si se pisan, lo avisa el control de superposición de abajo.
+    rangos = [(p.desde, p.hasta) for p in periodos]
+    for r in sorted(set(rangos)):
+        if rangos.count(r) > 1:
+            advertencias.append(f"Hay {rangos.count(r)} resúmenes del período {r[0]:%d/%m/%Y} al {r[1]:%d/%m/%Y}: "
+                                "revisá si hay archivos duplicados.")
     for a, b in zip(periodos, periodos[1:]):
         if abs(a.saldo_final - b.saldo_inicial) > 0.01:
             advertencias.append(
@@ -854,17 +870,37 @@ REGLAS_DEBITO = [
 
 # Reglas propias de cada banco: se evalúan antes que las generales
 REGLAS_BANCO = {
+    "SANTANDER": {
+        "C": [
+            (r"^ANUL\.? IMP\.? LEY 25\.?413", "C_DEV_LEY"),
+            (r"^ANUL", "C_DEV_OTRAS"),  # anulaciones (recaudación SIRCREB, comisiones, etc.)
+            (r"VALOR AL COBRO|DEPOSITOS? CH(EQUES?)?\b|DEP\.? CH\b|CANJE INTERNO", "C_CHEQUES"),
+            (r"TRANSFERENCIA RECIBIDA|CREDITO TRANSF|CREDIN|TRANSF MINORISTA RECIBIDA", "C_TERCEROS"),
+            (r"\bPROMO\b|BONIFICACION|SUPERCLUB", "C_PROMO"),
+        ],
+        "D": [
+            (r"LEY 25\.?413 (DEBITO|S/ ?DEB)", "D_LEY_DEB"),
+            (r"LEY 25\.?413 (CREDITO|S/ ?CRED)", "D_LEY_CRED"),
+            (r"RETENCION ARBA|RECAUDACION (IIBB|ARBA)|RET\.? ?IIBB", "D_SIRCREB"),  # IIBB sobre acreditaciones
+            (r"^TRANSFERENCIA (CTAS|REALIZADA|NO GRAVADA|INMEDIATA)|^TRANSF[A-Z.]* (ONLINE|MOBILE)|"
+             r"^DEBITO TRANSF", "TERCEROS"),
+            (r"PAGO DE SERVICIOS\s+ARBA", "D_EXTRA:PAGO IIBB"),
+            (r"RETIRO EN EFVO", "D_EXTRACCION"),
+            (r"RECHAZO DEP\.? E?CHEQ", "D_CH_RECH"),
+            (r"^ANUL", "D_DEVOLUCION"),
+            (r"^PAGO DE TARJETA DE CREDITO", "D_EXTRA:PAGO TARJETA DE CREDITO"),
+            (r"^SEG\b|SEGURO", "D_EXTRA:SEGUROS"),
+        ],
+    },
     "MERCADO PAGO": {
         "C": [
             (r"DINERO PLUS|DINERO EXPRESS|MONTO SOLICITADO|CREDITOS? DE MERCADO PAGO", "C_EXTRA:CREDITO PRESTAMO"),
             (r"^PAGO CANCELADO|^CANCELACION DE PAGO", "C_DEV_OTRAS"),
             (r"^LIQUIDACION DE DINERO|^DINERO RECIBIDO|^COBRO", "C_EXTRA:COBROS MERCADO PAGO"),
             (r"^RENDIMIENTOS?", "C_INTERESES"),
-            (r"COMPRA DE DOLAR", "C_EXTRA:COMPRA MONEDA EXTRANJERA"),  # cuenta en dólares: entran los comprados
         ],
         "D": [
             (r"CREDITOS? DE MERCADO PAGO|PAGO DE CUOTA", "D_PRESTAMO"),
-            (r"VENTA DE DOLAR", "D_EXTRA:VENTA MONEDA EXTRANJERA"),  # cuenta en dólares: salen los vendidos
             (r"DEBITO POR DEUDA.*(IIBB|INGRESOS BRUTOS)", "D_EXTRA:PAGO IIBB"),
             (r"FACTURAS? (VENCIDAS? )?DE MERCADO LIBRE", "D_EXTRA:FACTURAS MERCADO LIBRE"),  # cargos de venta MELI
             (r"DEBITO POR DEUDA.*(VALOR AGREGADO|GANANCIAS|AUTONOMOS|MONOTRIBUTO|AFIP|ARCA)", "D_AFIP"),
@@ -1053,6 +1089,8 @@ def clasificar(periodos, identificados=None, asignaciones=None, cuit_titular="",
                                  descripcion=desc, importe=imp, concepto=concepto_de(desc),
                                  contraparte=extraer_contraparte(desc))
                 _clasificar_auto(mov, cuit_titular, ultima_comision, p.banco, p.titular)
+                if p.moneda == "USD":
+                    mov.sugerida = CAMBIO_USD.get(mov.sugerida, mov.sugerida)
                 if mov.sugerida in ("D_GRAV21", "D_GRAV105", "D_EXENTO"):
                     ultima_comision = mov
                 elif mov.sugerida in ("D_IVA21", "D_IVA105"):
@@ -1169,6 +1207,11 @@ def _es_titular(cp, cuit_titular, titular):
     if cp.cuit and cuit_titular:
         return cp.cuit == cuit_titular
     return bool(titular and cp.nombre and _coincide_nombre(titular, cp.nombre))
+
+
+# En la cuenta en dólares lo que entra son dólares comprados y lo que sale, dólares vendidos
+CAMBIO_USD = {"C_EXTRA:VENTA MONEDA EXTRANJERA": "C_EXTRA:COMPRA MONEDA EXTRANJERA",
+              "D_EXTRA:COMPRA MONEDA EXTRANJERA": "D_EXTRA:VENTA MONEDA EXTRANJERA"}
 
 
 def _clasificar_auto(mov, cuit_titular, ultima_comision, banco="", titular=""):
