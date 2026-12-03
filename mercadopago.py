@@ -32,6 +32,13 @@ def procesar_mercadopago(archivo_pdf):
         reader = PyPDF2.PdfReader(io.BytesIO(archivo_pdf.read()))
         texto = "".join(page.extract_text() + "\n" for page in reader.pages)
 
+        # Cuentas con dólares: la sección "RESUMEN DE TENENCIAS EN DÓLARES" va en otra hoja
+        texto_usd = None
+        m_usd = re.search(r"RESUMEN DE TENENCIAS EN D", texto)
+        if m_usd:
+            texto_usd = texto[m_usd.start():]
+            texto = texto[:m_usd.start()]
+
         lineas = texto.splitlines()
 
         print(
@@ -306,355 +313,35 @@ def procesar_mercadopago(archivo_pdf):
         # Crear el archivo Excel
         if saldo_inicial and saldo_final:
             try:
-                output = io.BytesIO()
-
-                # Crear DataFrame con los movimientos
-                df = pd.DataFrame(movimientos)
-
-                # Función simple para convertir importes a numérico
-                def convertir_a_numerico(importe_str):
-                    """Convierte importe a numérico tratando punto como separador de miles y coma como decimal"""
-                    if not importe_str:
-                        return 0.0
-
-                    # Limpiar espacios y detectar signo
-                    importe_str = str(importe_str).strip()
-                    signo = -1 if importe_str.startswith("-") else 1
-                    importe_str = importe_str.lstrip("-").strip()
-
-                    # Formato argentino: punto = separador de miles, coma = decimal
-                    # Ejemplos: -1.400 = -1400, 33.688,50 = 33688.50, 1.234,56 = 1234.56
-
-                    if "," in importe_str:
-                        # Tiene decimales: 33.688,50
-                        partes = importe_str.split(",")
-                        parte_entera = partes[0].replace(
-                            ".", ""
-                        )  # Quitar puntos de miles: 33.688 -> 33688
-                        parte_decimal = partes[1]  # Mantener decimales: 50
-                        numero_str = f"{parte_entera}.{parte_decimal}"  # 33688.50
-                    else:
-                        # Solo enteros con separador de miles: 1.400 -> 1400
-                        numero_str = importe_str.replace(
-                            ".", ""
-                        )  # Quitar puntos: 1.400 -> 1400
-
-                    try:
-                        return signo * float(numero_str)
-                    except ValueError:
-                        # Si no se puede convertir, devolver 0
-                        return 0.0
-
-                # Convertir la columna Importe a numérico
-                if not df.empty:
-                    df["Importe"] = df["Importe"].apply(convertir_a_numerico)
-
-                # Separar movimientos en créditos y débitos
-                creditos = (
-                    df[df["Importe"] > 0].copy()
-                    if not df.empty
-                    else pd.DataFrame(columns=["Fecha", "Descripcion", "Importe"])
-                )
-                debitos = (
-                    df[df["Importe"] < 0].copy()
-                    if not df.empty
-                    else pd.DataFrame(columns=["Fecha", "Descripcion", "Importe"])
-                )
-
-                # Convertir débitos a valores absolutos para mejor visualización
-                if not debitos.empty:
-                    debitos["Importe"] = debitos["Importe"].abs()
-
-                # Nombre de la hoja
-                if cvu:
-                    # Usar el CVU como nombre de la hoja
-                    nombre_hoja = str(cvu)
-                else:
-                    # Fallback si no hay CVU
-                    nombre_hoja = (
-                        f"MercadoPago {nombre_titular[:15] if nombre_titular else 'Cuenta'}"
-                    )
-                nombre_limpio = limpiar_nombre_hoja(nombre_hoja)
-
-                # Crear el workbook y worksheet manualmente
                 from openpyxl import Workbook
-                from openpyxl.styles import Alignment, PatternFill, Font, Border, Side
-                from openpyxl.formatting.rule import CellIsRule
 
+                movs = [dict(m, Importe=convertir_a_numerico(m["Importe"])) for m in movimientos]
+                nombre_hoja = str(cvu) if cvu else (
+                    f"MercadoPago {nombre_titular[:15] if nombre_titular else 'Cuenta'}")
+
+                usd = _parsear_usd(texto_usd) if texto_usd else None
                 wb = Workbook()
-                ws = wb.active
-                
-                # ---------------------------------------------------------
-                # 1. PREPARACIÓN VISUAL GENERAL (Estilo Dashboard)
-                # ---------------------------------------------------------
-                ws.title = nombre_limpio
-                ws.sheet_view.showGridLines = False  # Ocultar líneas de cuadrícula
+                wb.remove(wb.active)
+                # Con cuenta en dólares: una hoja por cuenta (ARS / USD), como Galicia Más
+                hoja_ars = f"ARS {nombre_hoja}" if usd else nombre_hoja
+                _escribir_hoja(wb, hoja_ars, nombre_hoja, convertir_a_numerico(saldo_inicial),
+                               convertir_a_numerico(saldo_final), nombre_titular, periodo, movs, '"$ "#,##0.00')
+                total = len(movs)
+                if usd:
+                    titulo_usd = f"USD {usd['comitente']}" if usd["comitente"] else "USD"
+                    _escribir_hoja(wb, titulo_usd, titulo_usd, usd["saldo_inicial"], usd["saldo_final"],
+                                   nombre_titular, usd["periodo"] or periodo, usd["movimientos"],
+                                   '"US$ "#,##0.00')
+                    total += len(usd["movimientos"])
 
-                # Definición de Estilos y Colores
-                # Bordes
-                thin_border = Border(left=Side(style='thin', color="A6A6A6"), 
-                                     right=Side(style='thin', color="A6A6A6"), 
-                                     top=Side(style='thin', color="A6A6A6"), 
-                                     bottom=Side(style='thin', color="A6A6A6"))
-                
-                # Colores Corporativos / Semánticos
-                color_bg_main = "2C3E50" # Azul noche (Título principal)
-                color_txt_main = "FFFFFF"
-                
-                # Débitos (Rojos)
-                fill_head_deb = PatternFill(start_color="C00000", end_color="C00000", fill_type="solid")
-                fill_col_deb = PatternFill(start_color="F2DCDB", end_color="F2DCDB", fill_type="solid") 
-                fill_row_deb = PatternFill(start_color="FDE9D9", end_color="FDE9D9", fill_type="solid") # Salmón muy suave
-
-                # Créditos (Verdes)
-                fill_head_cred = PatternFill(start_color="00B050", end_color="00B050", fill_type="solid")
-                fill_col_cred = PatternFill(start_color="EBF1DE", end_color="EBF1DE", fill_type="solid")
-                fill_row_cred = PatternFill(start_color="F2F9F1", end_color="F2F9F1", fill_type="solid") # Verde muy suave
-
-                # ---------------------------------------------------------
-                # 2. ENCABEZADO DEL REPORTE
-                # ---------------------------------------------------------
-                ws.merge_cells("A1:G1")
-                titulo_main = ws["A1"]
-                titulo_main.value = f"REPORTE DE MOVIMIENTOS - {nombre_hoja}"
-                titulo_main.font = Font(size=14, bold=True, color=color_txt_main)
-                titulo_main.fill = PatternFill(start_color=color_bg_main, end_color=color_bg_main, fill_type="solid")
-                titulo_main.alignment = Alignment(horizontal="center", vertical="center")
-                ws.row_dimensions[1].height = 25
-
-                # ---------------------------------------------------------
-                # 3. RESUMEN DE SALDOS (Caja estilo tarjeta)
-                # ---------------------------------------------------------
-                # Fila 3 y 4 para saldos
-                ws["A3"] = "SALDO INICIAL"
-                ws["A3"].font = Font(bold=True, size=10, color="666666")
-                
-                if saldo_inicial:
-                    ws["B3"] = convertir_a_numerico(saldo_inicial)
-                    ws["B3"].number_format = '"$ "#,##0.00'
-                    ws["B3"].font = Font(bold=True, size=11)
-                else:
-                    ws["B3"] = 0
-
-                ws["A4"] = "SALDO FINAL"
-                ws["A4"].font = Font(bold=True, size=10, color="666666")
-
-                if saldo_final:
-                    ws["B4"] = convertir_a_numerico(saldo_final)
-                    ws["B4"].number_format = '"$ "#,##0.00'
-                    ws["B4"].font = Font(bold=True, size=11)
-                else:
-                    ws["B4"] = 0
-                
-                # Borde discreto para los saldos
-                for r in [3, 4]:
-                    ws[f"B{r}"].border = Border(bottom=Side(style='thin', color="DDDDDD"))
-
-                # ---------------------------------------------------------
-                # 3.1. INFORMACIÓN ADICIONAL (Titular / Período) - Centro derecha
-                # ---------------------------------------------------------
-                ws["D3"] = "TITULAR"
-                ws["D3"].font = Font(bold=True, size=10, color="666666")
-                ws["D3"].alignment = Alignment(horizontal='right')
-                
-                ws["E3"] = nombre_titular if nombre_titular else "Desconocido"
-                ws["E3"].font = Font(bold=True, size=11)
-                ws["E3"].alignment = Alignment(horizontal='center')
-                ws.merge_cells("E3:G3")
-                
-                ws["D4"] = "PERÍODO"
-                ws["D4"].font = Font(bold=True, size=10, color="666666")
-                ws["D4"].alignment = Alignment(horizontal='right')
-
-                ws["E4"] = periodo if periodo else "Desconocido"
-                ws["E4"].font = Font(bold=True, size=11)
-                ws["E4"].alignment = Alignment(horizontal='center')
-                ws.merge_cells("E4:G4")
-
-                # Bordes para info
-                for r in [3, 4]:
-                     for c in ["E", "F", "G"]:
-                        ws[f"{c}{r}"].border = Border(bottom=Side(style='thin', color="DDDDDD"))
-
-                # ---------------------------------------------------------
-                # 3.2. CONTROL DE INTEGRIDAD (Fila 7, Separado -> D6/D7 Centrado)
-                # ---------------------------------------------------------
-                # Lo ponemos vertical en columna D
-                ws["D6"] = "CONTROL DE SALDOS"
-                ws["D6"].font = Font(bold=True, size=10, color="666666")
-                ws["D6"].alignment = Alignment(horizontal='center', vertical='bottom')
-
-                # Reservamos D7 para el valor
-                cell_control = ws["D7"]
-                cell_control.font = Font(bold=True, size=12)
-                cell_control.alignment = Alignment(horizontal='center', vertical='center')
-                cell_control.border = Border(bottom=Side(style='thin', color="A6A6A6"), 
-                                             top=Side(style='thin', color="A6A6A6"),
-                                             left=Side(style='thin', color="A6A6A6"),
-                                             right=Side(style='thin', color="A6A6A6"))
-
-                # ---------------------------------------------------------
-                # 4. TABLAS DE DATOS
-                # ---------------------------------------------------------
-                fila_inicio_tablas = 10
-                
-                # HEADERS FIJOS
-                # CRÉDITOS (A-C)
-                f_header = fila_inicio_tablas
-                ws.merge_cells(f"A{f_header}:C{f_header}")
-                ws[f"A{f_header}"] = "CRÉDITOS" 
-                ws[f"A{f_header}"].fill = fill_head_cred
-                ws[f"A{f_header}"].font = Font(bold=True, color="FFFFFF")
-                ws[f"A{f_header}"].alignment = Alignment(horizontal='center')
-                ws[f"A{f_header}"].border = thin_border
-                
-                headers = ["Fecha", "Descripción", "Importe"]
-                cols_cred = ["A", "B", "C"]
-                f_sub = f_header + 1
-                for i, h in enumerate(headers):
-                    c = ws[f"{cols_cred[i]}{f_sub}"]
-                    c.value = h
-                    c.fill = fill_col_cred
-                    c.font = Font(bold=True)
-                    c.alignment = Alignment(horizontal='center')
-                    c.border = thin_border
-                
-                # DÉBITOS (E-G)
-                ws.merge_cells(f"E{f_header}:G{f_header}")
-                ws[f"E{f_header}"] = "DÉBITOS" 
-                ws[f"E{f_header}"].fill = fill_head_deb
-                ws[f"E{f_header}"].font = Font(bold=True, color="FFFFFF")
-                ws[f"E{f_header}"].alignment = Alignment(horizontal='center')
-                ws[f"E{f_header}"].border = thin_border
-                
-                cols_deb = ["E", "F", "G"]
-                for i, h in enumerate(headers):
-                    c = ws[f"{cols_deb[i]}{f_sub}"]
-                    c.value = h
-                    c.fill = fill_col_deb
-                    c.font = Font(bold=True)
-                    c.alignment = Alignment(horizontal='center')
-                    c.border = thin_border
-                    
-                # --- LLENADO DE DATOS (PARALELO) ---
-                fila_dato_start = f_sub + 1
-                
-                # 1. CRÉDITOS
-                f_cred = fila_dato_start
-                if creditos.empty:
-                    ws.merge_cells(f"A{f_cred}:C{f_cred}")
-                    ws[f"A{f_cred}"] = "SIN MOVIMIENTOS"
-                    ws[f"A{f_cred}"].font = Font(italic=True, color="666666")
-                    ws[f"A{f_cred}"].alignment = Alignment(horizontal='center')
-                    ws[f"A{f_cred}"].border = thin_border
-                    f_cred += 1
-                else:
-                    start_c = f_cred
-                    for _, r in creditos.iterrows():
-                        ws[f"A{f_cred}"] = r["Fecha"]  # MP dates are strings usually
-                        ws[f"A{f_cred}"].fill = fill_row_cred
-                        ws[f"A{f_cred}"].alignment = Alignment(horizontal='center')
-                        ws[f"A{f_cred}"].border = thin_border
-
-                        ws[f"B{f_cred}"] = str(r["Descripcion"])
-                        ws[f"B{f_cred}"].fill = fill_row_cred
-                        ws[f"B{f_cred}"].border = thin_border
-
-                        ws[f"C{f_cred}"] = r["Importe"]
-                        ws[f"C{f_cred}"].number_format = '"$ "#,##0.00'
-                        ws[f"C{f_cred}"].fill = fill_row_cred
-                        ws[f"C{f_cred}"].border = thin_border
-                        f_cred += 1
-                    
-                    # Total Créditos
-                    ws.merge_cells(f"A{f_cred}:B{f_cred}")
-                    ws[f"A{f_cred}"] = "TOTAL CRÉDITOS"
-                    ws[f"A{f_cred}"].font = Font(bold=True)
-                    ws[f"A{f_cred}"].alignment = Alignment(horizontal='right')
-                    ws[f"A{f_cred}"].fill = fill_col_cred
-                    ws[f"A{f_cred}"].border = thin_border
-                    
-                    ws[f"C{f_cred}"] = f"=SUM(C{start_c}:C{f_cred-1})"
-                    ws[f"C{f_cred}"].number_format = '"$ "#,##0.00'
-                    ws[f"C{f_cred}"].font = Font(bold=True)
-                    ws[f"C{f_cred}"].fill = fill_col_cred
-                    ws[f"C{f_cred}"].border = thin_border
-                    f_cred += 1
-
-                # 2. DÉBITOS
-                f_deb = fila_dato_start
-                if debitos.empty:
-                    ws.merge_cells(f"E{f_deb}:G{f_deb}")
-                    ws[f"E{f_deb}"] = "SIN MOVIMIENTOS"
-                    ws[f"E{f_deb}"].font = Font(italic=True, color="666666")
-                    ws[f"E{f_deb}"].alignment = Alignment(horizontal='center')
-                    ws[f"E{f_deb}"].border = thin_border
-                    f_deb += 1
-                else:
-                    start_d = f_deb
-                    for _, r in debitos.iterrows():
-                        ws[f"E{f_deb}"] = r["Fecha"]
-                        ws[f"E{f_deb}"].fill = fill_row_deb
-                        ws[f"E{f_deb}"].alignment = Alignment(horizontal='center')
-                        ws[f"E{f_deb}"].border = thin_border
-
-                        ws[f"F{f_deb}"] = str(r["Descripcion"])
-                        ws[f"F{f_deb}"].fill = fill_row_deb
-                        ws[f"F{f_deb}"].border = thin_border
-
-                        ws[f"G{f_deb}"] = r["Importe"]
-                        ws[f"G{f_deb}"].number_format = '"$ "#,##0.00'
-                        ws[f"G{f_deb}"].fill = fill_row_deb
-                        ws[f"G{f_deb}"].border = thin_border
-                        f_deb += 1
-                    
-                    # Total Débitos
-                    ws.merge_cells(f"E{f_deb}:F{f_deb}")
-                    ws[f"E{f_deb}"] = "TOTAL DÉBITOS"
-                    ws[f"E{f_deb}"].font = Font(bold=True)
-                    ws[f"E{f_deb}"].alignment = Alignment(horizontal='right')
-                    ws[f"E{f_deb}"].fill = fill_col_deb
-                    ws[f"E{f_deb}"].border = thin_border
-                    
-                    ws[f"G{f_deb}"] = f"=SUM(G{start_d}:G{f_deb-1})"
-                    ws[f"G{f_deb}"].number_format = '"$ "#,##0.00'
-                    ws[f"G{f_deb}"].font = Font(bold=True)
-                    ws[f"G{f_deb}"].fill = fill_col_deb
-                    ws[f"G{f_deb}"].border = thin_border
-                    f_deb += 1
-
-                f_ini = "B3"
-                f_tot_cred = f"C{f_cred-1}" if not creditos.empty else "0"
-                f_tot_deb = f"G{f_deb-1}" if not debitos.empty else "0"
-                f_fin = "B4"
-                
-                # Asignamos a D7
-                ws["D7"] = f"={f_ini}+{f_tot_cred}-{f_tot_deb}-{f_fin}"
-                ws["D7"].number_format = '"$ "#,##0.00'
-
-                # FORMATO CONDICIONAL: ROJO SI NO ES CERO
-                red_fill = PatternFill(start_color='FFC7CE', end_color='FFC7CE', fill_type='solid')
-                red_font = Font(color='9C0006', bold=True)
-                
-                ws.conditional_formatting.add('D7', 
-                    CellIsRule(operator='notEqual', formula=['0'], stopIfTrue=True, fill=red_fill, font=red_font))
-
-                # Ajustar ancho de columnas
-                ws.column_dimensions["A"].width = 12
-                ws.column_dimensions["B"].width = 45
-                ws.column_dimensions["C"].width = 18
-                ws.column_dimensions["D"].width = 25 
-                ws.column_dimensions["E"].width = 12
-                ws.column_dimensions["F"].width = 45
-                ws.column_dimensions["G"].width = 18
-
-                # Guardar en BytesIO
+                output = io.BytesIO()
                 wb.save(output)
-
-                # Preparar el archivo para descarga
                 output.seek(0)
-
-                st.success(f"Archivo Excel creado con {len(movimientos)} movimientos")
+                if usd:
+                    st.success(f"Archivo Excel creado con 2 hojas (pesos: {len(movs)} movimientos, "
+                               f"dólares: {len(usd['movimientos'])} movimientos)")
+                else:
+                    st.success(f"Archivo Excel creado con {total} movimientos")
                 return output.getvalue()
 
             except Exception as e:
@@ -679,3 +366,192 @@ def procesar_mercadopago(archivo_pdf):
 
         st.error(f"Detalles del error: {traceback.format_exc()}")
         return None
+
+
+def convertir_a_numerico(importe_str):
+    """Importe argentino a número: punto = miles, coma = decimal (-1.400 -> -1400; 33.688,50 -> 33688.5)."""
+    if not importe_str:
+        return 0.0
+    importe_str = str(importe_str).strip()
+    signo = -1 if importe_str.startswith("-") else 1
+    importe_str = importe_str.lstrip("-").strip()
+    if "," in importe_str:
+        entera, decimal = importe_str.split(",", 1)
+        numero_str = f"{entera.replace('.', '')}.{decimal}"
+    else:
+        numero_str = importe_str.replace(".", "")
+    try:
+        return signo * float(numero_str)
+    except ValueError:
+        return 0.0
+
+
+_RE_MOV_USD = re.compile(
+    r"^(\d{2}-\d{2}-\d{4})\s*(.*?)\s*(\d{10,})\s*US\$\s*(-?[\d.,]+)"
+    r"(?:\s+\$\s*(-?[\d.,]+)\s+\$\s*([\d.,]+))?\s+US\$\s*(-?[\d.,]+)\s*$")
+
+
+def _parsear_usd(texto_usd):
+    """Sección 'RESUMEN DE TENENCIAS EN DÓLARES'. Columnas: Fecha, Descripción, ID, Valor (US$),
+    Pesos usados/recibidos, Cotización del dólar, Saldo (US$). Pesos y cotización se agregan a la descripción."""
+    def saldo(etiqueta):
+        m = re.search(etiqueta + r"\s*:\s*US\$\s*(-?[\d.,]+)", texto_usd, re.IGNORECASE)
+        return convertir_a_numerico(m.group(1)) if m else 0.0
+
+    m_com = re.search(r"Comitente:\s*(\d+)", texto_usd)
+    m_per = re.search(r"^(.*?)(?:Periodo|Período):", texto_usd, re.MULTILINE)
+    movimientos = []
+    actual = None
+    for linea in texto_usd.splitlines():
+        linea = linea.strip()
+        if not linea:
+            continue
+        if re.match(r"^\d{2}-\d{2}-\d{4}", linea):
+            actual = linea
+        elif actual is not None:
+            actual += " " + linea
+        else:
+            continue
+        m = _RE_MOV_USD.match(" ".join(actual.split()))
+        if m:
+            fecha, desc, _id, valor, pesos, cotiz, _saldo = m.groups()
+            desc = " ".join(desc.split())
+            if pesos:
+                desc += f" (pesos $ {pesos.lstrip('-')}, cotiz. $ {cotiz})"
+            movimientos.append({"Fecha": fecha, "Descripcion": desc, "Importe": convertir_a_numerico(valor)})
+            actual = None
+    return {
+        "comitente": m_com.group(1) if m_com else "",
+        "periodo": m_per.group(1).strip() if m_per else None,
+        "saldo_inicial": saldo(r"Saldo\s+inicial"),
+        "saldo_final": saldo(r"Saldo\s+final"),
+        "movimientos": movimientos,
+    }
+
+
+def _escribir_hoja(wb, nombre_hoja, titulo, saldo_inicial, saldo_final, nombre_titular, periodo, movimientos,
+                   formato):
+    """Hoja de reporte (saldos, titular, período, control y créditos/débitos en paralelo)."""
+    from openpyxl.styles import Alignment, PatternFill, Font, Border, Side
+    from openpyxl.formatting.rule import CellIsRule
+
+    creditos = [m for m in movimientos if m["Importe"] > 0]
+    debitos = [dict(m, Importe=abs(m["Importe"])) for m in movimientos if m["Importe"] < 0]
+
+    ws = wb.create_sheet(title=limpiar_nombre_hoja(nombre_hoja))
+    ws.sheet_view.showGridLines = False
+
+    thin_border = Border(left=Side(style='thin', color="A6A6A6"), right=Side(style='thin', color="A6A6A6"),
+                         top=Side(style='thin', color="A6A6A6"), bottom=Side(style='thin', color="A6A6A6"))
+    color_bg_main = "2C3E50"
+    fill_head_deb = PatternFill(start_color="C00000", end_color="C00000", fill_type="solid")
+    fill_col_deb = PatternFill(start_color="F2DCDB", end_color="F2DCDB", fill_type="solid")
+    fill_row_deb = PatternFill(start_color="FDE9D9", end_color="FDE9D9", fill_type="solid")
+    fill_head_cred = PatternFill(start_color="00B050", end_color="00B050", fill_type="solid")
+    fill_col_cred = PatternFill(start_color="EBF1DE", end_color="EBF1DE", fill_type="solid")
+    fill_row_cred = PatternFill(start_color="F2F9F1", end_color="F2F9F1", fill_type="solid")
+
+    # Encabezado
+    ws.merge_cells("A1:G1")
+    ws["A1"].value = f"REPORTE DE MOVIMIENTOS - {titulo}"
+    ws["A1"].font = Font(size=14, bold=True, color="FFFFFF")
+    ws["A1"].fill = PatternFill(start_color=color_bg_main, end_color=color_bg_main, fill_type="solid")
+    ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 25
+
+    # Saldos
+    for r, etiqueta, valor in ((3, "SALDO INICIAL", saldo_inicial), (4, "SALDO FINAL", saldo_final)):
+        ws[f"A{r}"] = etiqueta
+        ws[f"A{r}"].font = Font(bold=True, size=10, color="666666")
+        ws[f"B{r}"] = valor
+        ws[f"B{r}"].number_format = formato
+        ws[f"B{r}"].font = Font(bold=True, size=11)
+        ws[f"B{r}"].border = Border(bottom=Side(style='thin', color="DDDDDD"))
+
+    # Titular / Período
+    for r, etiqueta, valor in ((3, "TITULAR", nombre_titular), (4, "PERÍODO", periodo)):
+        ws[f"D{r}"] = etiqueta
+        ws[f"D{r}"].font = Font(bold=True, size=10, color="666666")
+        ws[f"D{r}"].alignment = Alignment(horizontal='right')
+        ws[f"E{r}"] = valor if valor else "Desconocido"
+        ws[f"E{r}"].font = Font(bold=True, size=11)
+        ws[f"E{r}"].alignment = Alignment(horizontal='center')
+        ws.merge_cells(f"E{r}:G{r}")
+        for c in ["E", "F", "G"]:
+            ws[f"{c}{r}"].border = Border(bottom=Side(style='thin', color="DDDDDD"))
+
+    # Control de saldos
+    ws["D6"] = "CONTROL DE SALDOS"
+    ws["D6"].font = Font(bold=True, size=10, color="666666")
+    ws["D6"].alignment = Alignment(horizontal='center', vertical='bottom')
+    ws["D7"].font = Font(bold=True, size=12)
+    ws["D7"].alignment = Alignment(horizontal='center', vertical='center')
+    ws["D7"].border = thin_border
+
+    # Tablas
+    f_header = 10
+    f_sub = f_header + 1
+    headers = ["Fecha", "Descripción", "Importe"]
+
+    def tabla(cols, titulo_tabla, fill_head, fill_col, fill_row, filas, etiqueta_total):
+        ws.merge_cells(f"{cols[0]}{f_header}:{cols[2]}{f_header}")
+        c = ws[f"{cols[0]}{f_header}"]
+        c.value = titulo_tabla
+        c.fill = fill_head
+        c.font = Font(bold=True, color="FFFFFF")
+        c.alignment = Alignment(horizontal='center')
+        c.border = thin_border
+        for col, h in zip(cols, headers):
+            c = ws[f"{col}{f_sub}"]
+            c.value = h
+            c.fill = fill_col
+            c.font = Font(bold=True)
+            c.alignment = Alignment(horizontal='center')
+            c.border = thin_border
+        f = f_sub + 1
+        if not filas:
+            ws.merge_cells(f"{cols[0]}{f}:{cols[2]}{f}")
+            ws[f"{cols[0]}{f}"] = "SIN MOVIMIENTOS"
+            ws[f"{cols[0]}{f}"].font = Font(italic=True, color="666666")
+            ws[f"{cols[0]}{f}"].alignment = Alignment(horizontal='center')
+            ws[f"{cols[0]}{f}"].border = thin_border
+            return None
+        inicio = f
+        for m in filas:
+            ws[f"{cols[0]}{f}"] = m["Fecha"]
+            ws[f"{cols[0]}{f}"].alignment = Alignment(horizontal='center')
+            ws[f"{cols[1]}{f}"] = str(m["Descripcion"])
+            ws[f"{cols[2]}{f}"] = m["Importe"]
+            ws[f"{cols[2]}{f}"].number_format = formato
+            for col in cols:
+                ws[f"{col}{f}"].fill = fill_row
+                ws[f"{col}{f}"].border = thin_border
+            f += 1
+        ws.merge_cells(f"{cols[0]}{f}:{cols[1]}{f}")
+        ws[f"{cols[0]}{f}"] = etiqueta_total
+        ws[f"{cols[0]}{f}"].font = Font(bold=True)
+        ws[f"{cols[0]}{f}"].alignment = Alignment(horizontal='right')
+        ws[f"{cols[0]}{f}"].fill = fill_col
+        ws[f"{cols[0]}{f}"].border = thin_border
+        ws[f"{cols[2]}{f}"] = f"=SUM({cols[2]}{inicio}:{cols[2]}{f - 1})"
+        ws[f"{cols[2]}{f}"].number_format = formato
+        ws[f"{cols[2]}{f}"].font = Font(bold=True)
+        ws[f"{cols[2]}{f}"].fill = fill_col
+        ws[f"{cols[2]}{f}"].border = thin_border
+        return f"{cols[2]}{f}"
+
+    tot_cred = tabla(["A", "B", "C"], "CRÉDITOS", fill_head_cred, fill_col_cred, fill_row_cred, creditos,
+                     "TOTAL CRÉDITOS") or "0"
+    tot_deb = tabla(["E", "F", "G"], "DÉBITOS", fill_head_deb, fill_col_deb, fill_row_deb, debitos,
+                    "TOTAL DÉBITOS") or "0"
+
+    ws["D7"] = f"=B3+{tot_cred}-{tot_deb}-B4"
+    ws["D7"].number_format = formato
+    red_fill = PatternFill(start_color='FFC7CE', end_color='FFC7CE', fill_type='solid')
+    red_font = Font(color='9C0006', bold=True)
+    ws.conditional_formatting.add('D7', CellIsRule(operator='notEqual', formula=['0'], stopIfTrue=True,
+                                                   fill=red_fill, font=red_font))
+
+    for col, ancho in zip("ABCDEFG", (12, 45, 18, 25, 12, 45, 18)):
+        ws.column_dimensions[col].width = ancho
+    return ws
