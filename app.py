@@ -1,3 +1,4 @@
+import os
 import streamlit as st
 from frances import procesar_bbva_frances
 from santander import procesar_santander_rio
@@ -139,6 +140,17 @@ st.title("Selector de Banco y Subida de PDF")
 
 # Selector de banco
 banco_seleccionado = st.selectbox("Selecciona un banco:", bancos)
+
+# Imagen de ejemplo del formato (anonimizada) para reconocer cuál corresponde al PDF
+from formatos_ejemplo import ruta_imagen
+_ejemplo = ruta_imagen(banco_seleccionado, os.path.dirname(os.path.abspath(__file__)))
+if _ejemplo:
+    with st.expander("¿Cómo es este formato? (ver ejemplo)"):
+        # Se pasan los bytes (no la ruta): con rutas de Windows Streamlit puede tomarla como URL y no mostrarla
+        with open(_ejemplo, "rb") as _f:
+            _img_bytes = _f.read()
+        st.image(_img_bytes, use_column_width=True,
+                 caption=f"Ejemplo de resumen '{banco_seleccionado}' (datos tapados). Compará encabezado y columnas.")
 
 # Modo anual / multi-período (bancos con resumen anual)
 BANCOS_ANUAL = {"Galicia": "GALICIA", "Galicia Más": "GALICIA", "Credicoop": "CREDICOOP",

@@ -31,3 +31,6 @@ memoria_clientes/
 # Datos privados del estudio (lista de clientes) - NUNCA subir
 .streamlit/secrets.toml
 clientes_estudio*
+
+# PDFs de ejemplo para generar las imágenes de formato (datos de clientes) - NUNCA subir
+ejemplos_pdf/
