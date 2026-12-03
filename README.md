@@ -49,12 +49,14 @@ streamlit run app.py
 
 ---
 
-## Resumen anual / varios períodos (Galicia, Credicoop)
+## Resumen anual / varios períodos (Galicia, Galicia Más, Credicoop, MercadoPago, Santander Rio)
 
-En la app seleccioná el banco **Galicia** o **Credicoop** y elegí el modo **"Resumen anual / varios períodos (Excel)"**;
-subí juntos los Excel mensuales que genera el modo mensual de ese banco. La app:
+En la app seleccioná el banco y elegí el modo **"Resumen anual / varios períodos (PDF o Excel)"**; subí juntos los
+PDF tal como los descarga el banco o los Excel mensuales que genera el modo mensual (se pueden mezclar). Los
+resúmenes con cuentas en pesos y dólares generan un anual por cuenta. La app:
 
-1. Ordena los resúmenes por fecha de cierre y controla saldos (continuidad entre meses, duplicados).
+1. Asigna cada movimiento al mes de su fecha y controla saldos (continuidad entre meses, duplicados, PDF que son
+   imagen: ese mes queda en 0 y se avisa).
 2. Clasifica cada movimiento en las columnas de la planilla contable (DATOS CUENTAS / MOVIMIENTOS / resumen).
 3. Permite, antes de generar, identificar CUITs o razones sociales (socios, empresas, cuentas propias) y
    reasignar movimientos a revisar a otra columna o a una columna nueva.

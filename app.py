@@ -155,7 +155,7 @@ BANCOS_ANUAL = {"Galicia": "GALICIA", "Galicia Más": "GALICIA", "Credicoop": "C
 if banco_seleccionado in BANCOS_ANUAL:
     modo = st.radio(
         "Modo",
-        ["Resumen mensual (PDF)", "Resumen anual / varios períodos (Excel)", "Completar mes en planilla anual"],
+        ["Resumen mensual (PDF)", "Resumen anual / varios períodos (PDF o Excel)", "Completar mes en planilla anual"],
         horizontal=True,
         key="anual_modo",
     )
