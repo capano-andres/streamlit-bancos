@@ -618,9 +618,19 @@ def _leer_hoja_mensual(ws, nombre_archivo, banco_esperado=None):
                    creditos=creditos, debitos=debitos, banco=banco)
 
 
+def _fin_real(p):
+    """Fecha hasta la que el período tiene datos. Los meses que vienen de un anual de la app van del 1 al último
+    día del mes, pero el último mes puede estar cargado en parte (ej. sólo hasta el 01/10): se usa la fecha del
+    último movimiento, para no confundir el orden con un resumen nuevo que empieza el 02/10."""
+    if p.fijas is None or p.vacio:
+        return p.hasta
+    fechas = [f for f in (_parse_fecha(m[0]) for m in p.creditos + p.debitos) if f]
+    return max(fechas) if fechas else p.desde
+
+
 def preparar_periodos(periodos):
     """Ordena por fecha de cierre, asigna etiquetas y devuelve (periodos, advertencias)."""
-    periodos = sorted(periodos, key=lambda p: (p.hasta, p.desde))
+    periodos = sorted(periodos, key=lambda p: (_fin_real(p), p.desde))
     advertencias = []
     _etiquetar(periodos)
     todos, periodos = periodos, [p for p in periodos if not p.vacio]
@@ -639,7 +649,7 @@ def preparar_periodos(periodos):
             advertencias.append(
                 f"Saldo final de {a.etiqueta} ({a.saldo_final:,.2f}) ≠ saldo inicial de {b.etiqueta} ({b.saldo_inicial:,.2f}): "
                 "puede faltar un resumen intermedio.")
-        if b.desde < a.hasta:
+        if b.desde < _fin_real(a):
             advertencias.append(f"Los períodos {a.etiqueta} y {b.etiqueta} se superponen.")
     cuentas = {p.cuenta for p in periodos}
     if len(cuentas) > 1:
@@ -748,7 +758,7 @@ def reagrupar_por_fecha(periodos):
     advertencias = []
     if repetidos:
         advertencias.append(f"{repetidos} movimiento(s) de los resúmenes subidos ya estaban en el anual: no se duplican.")
-    ultimo = max(reales, key=lambda p: p.hasta)
+    ultimo = max(reales, key=lambda p: (_fin_real(p), p.desde))
     if abs(saldo - ultimo.saldo_final) > 0.01:
         advertencias.append(f"El saldo recalculado al {ultimo.hasta:%d/%m/%Y} ({saldo:,.2f}) no coincide con el saldo "
                             f"final del último resumen ({ultimo.saldo_final:,.2f}): puede faltar un resumen intermedio.")
